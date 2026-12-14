@@ -92,12 +92,18 @@ export interface RsvpForEventInput {
   attendeeName: string;
   attendeePubkey: Hex;
   attendeeCkbAddress: string;
+  /** Per-identity bearer token proving ownership of an existing pubkey (required for VIP/owned pubkeys). */
+  identityToken?: string;
+  /** Set ONLY by the HTTP layer after verifying demo mode + admin token for a matching managed node. */
+  demoAdminVerified?: boolean;
   autoPayFromNodeId?: string;
 }
 
 export interface RsvpResult {
   rsvp: PublicRsvpRecord;
   rsvpSecret: string;
+  /** Issued once on the first RSVP for a new pubkey so the attendee can prove pubkey ownership on future RSVPs. */
+  identityToken?: string;
 }
 
 export interface CheckInAttendeeInput {
@@ -1024,11 +1030,66 @@ export class TurnupService {
 
       await this.sweepExpiredHoldsLocked(event, now);
 
+      // B1: If autoPayFromNodeId is used, ensure the managed node exists and owns attendeePubkey.
+      let demoNodeOwnsPubkey = false;
+      if (input.autoPayFromNodeId) {
+        const payerNode = this.fiber
+          .getParticipants()
+          .find((p) => p.id === input.autoPayFromNodeId);
+        if (!payerNode || payerNode.role === 'hub') {
+          throw new TurnupError(
+            400,
+            'INVALID_DEMO_NODE',
+            `Unknown or non-payer demo node: ${input.autoPayFromNodeId}`,
+          );
+        }
+        if (payerNode.pubkey.toLowerCase() !== attendeePubkey) {
+          throw new TurnupError(
+            403,
+            'DEMO_NODE_PUBKEY_MISMATCH',
+            'Demo auto-pay node pubkey must match attendeePubkey',
+          );
+        }
+        demoNodeOwnsPubkey = Boolean(input.demoAdminVerified);
+      }
+
+      const existingReputation = this.db.getReputation(attendeePubkey);
+      const existingIdentityHash = this.db.getIdentityTokenHash(attendeePubkey);
+
+      // B2 (C8): Proof of pubkey ownership before reusing an existing identity or claiming VIP 0x tier.
+      const hasValidIdentityToken = Boolean(
+        existingIdentityHash &&
+          input.identityToken &&
+          timingSafeHexEqual(sha256Utf8(input.identityToken), existingIdentityHash),
+      );
+      const pubkeyProven = hasValidIdentityToken || demoNodeOwnsPubkey;
+
+      if (existingReputation) {
+        const existingTier = computeReputationTier(
+          existingReputation.attendedCount,
+          existingReputation.noShowCount,
+        );
+        if ((existingIdentityHash || existingTier.tier === 'vip') && !pubkeyProven) {
+          throw new TurnupError(
+            403,
+            'PUBKEY_OWNERSHIP_REQUIRED',
+            'Valid identityToken required to RSVP with this pubkey',
+          );
+        }
+      }
+
       const reputation = this.ensureReputation({
         attendeeId,
         attendeeName,
         attendeePubkey,
       });
+
+      let issuedIdentityToken: string | undefined;
+      if (!existingIdentityHash) {
+        issuedIdentityToken = randomHex32();
+        this.db.setIdentityTokenHash(attendeePubkey, sha256Utf8(issuedIdentityToken));
+      }
+
       const tierInfo = computeReputationTier(reputation.attendedCount, reputation.noShowCount);
       if (
         reputation.reliabilityScore !== tierInfo.reliabilityScore ||
@@ -1144,7 +1205,11 @@ export class TurnupService {
             waitlistPosition: reserved.waitlistPosition,
           },
         );
-        return { rsvp: toPublicRsvp(reserved), rsvpSecret };
+        return {
+          rsvp: toPublicRsvp(reserved),
+          rsvpSecret,
+          ...(issuedIdentityToken ? { identityToken: issuedIdentityToken } : {}),
+        };
       }
 
       if (reserved.status === 'vip_confirmed') {
@@ -1159,7 +1224,11 @@ export class TurnupService {
             reliabilityScore: tierInfo.reliabilityScore,
           },
         );
-        return { rsvp: toPublicRsvp(reserved), rsvpSecret };
+        return {
+          rsvp: toPublicRsvp(reserved),
+          rsvpSecret,
+          ...(issuedIdentityToken ? { identityToken: issuedIdentityToken } : {}),
+        };
       }
 
       let invoice;
@@ -1218,6 +1287,14 @@ export class TurnupService {
             paymentHash: invoice.paymentHash,
           });
         } catch (err) {
+          // Clean up unpaid reservation so the attendee is not locked out for 10 min
+          try {
+            await this.fiber.cancelHoldInvoice(invoice.paymentHash);
+          } catch {
+            // ignore cleanup error
+          }
+          this.db.deleteRsvp(reserved.id);
+          this.persistEngines();
           this.emitTelemetry('settle_error', `Hold payment failed for ${attendeeName}`, event.id, {
             rsvpId: reserved.id,
             error: safeErrorMessage(err),
@@ -1230,11 +1307,13 @@ export class TurnupService {
         }
         this.persistEngines();
         if (paid.status !== 'Received') {
-          this.db.updateRsvpStatusIf(reserved.id, 'pending_hold', {
-            invoiceStatus: paid.status,
-            updatedAt: this.currentNow(),
-          });
-          latest = this.db.getRsvp(reserved.id)!;
+          try {
+            await this.fiber.cancelHoldInvoice(invoice.paymentHash);
+          } catch {
+            // ignore cleanup error
+          }
+          this.db.deleteRsvp(reserved.id);
+          this.persistEngines();
           throw new TurnupError(
             502,
             'HOLD_PAYMENT_FAILED',
@@ -1263,7 +1342,11 @@ export class TurnupService {
         );
       }
 
-      return { rsvp: toPublicRsvp(latest), rsvpSecret };
+      return {
+        rsvp: toPublicRsvp(latest),
+        rsvpSecret,
+        ...(issuedIdentityToken ? { identityToken: issuedIdentityToken } : {}),
+      };
     });
   }
 
@@ -2483,7 +2566,12 @@ export class TurnupService {
           );
           continue;
         }
-        let result: Awaited<ReturnType<FiberEngine['sendPayout']>>;
+        // B3 (C6): Mark inflight BEFORE dispatching so a crash or throw never silently resends.
+        let dispatchedHash: Hex | null = payout.paymentHash;
+        this.db.savePayout({ ...payout, status: 'inflight', error: null });
+
+        let result: Awaited<ReturnType<FiberEngine['sendPayout']>> | null = null;
+        let threwError: string | null = null;
         try {
           result = await this.fiber.sendPayout({
             targetPubkey: payout.recipientPubkey,
@@ -2493,26 +2581,39 @@ export class TurnupService {
               '0x2': event.id,
               '0x3': payout.reason,
             },
+            onDispatched: (paymentHash) => {
+              dispatchedHash = paymentHash;
+              this.db.savePayout({
+                ...payout,
+                paymentHash,
+                status: 'inflight',
+                error: null,
+              });
+            },
           });
         } catch (err) {
-          result = {
-            paymentHash: payout.paymentHash as Hex,
-            paymentPreimage: null,
-            status: 'Failed',
-            feeShannons: '0',
-            latencyMs: 0,
-            failedError: safeErrorMessage(err),
-          };
+          threwError = safeErrorMessage(err);
         }
         this.persistEngines();
-        const success = result.status === 'Success';
+
+        const finalHash = (result?.paymentHash ?? dispatchedHash) as Hex | null;
+        const nextStatus: PayoutRecord['status'] = threwError
+          ? 'inflight'
+          : result!.status === 'Success'
+            ? 'success'
+            : result!.status === 'Failed'
+              ? 'failed'
+              : 'inflight';
+        const success = nextStatus === 'success';
         const updated: PayoutRecord = {
           ...payout,
-          paymentHash: (result.paymentHash ?? payout.paymentHash) as Hex | null,
-          status: success ? 'success' : 'failed',
-          feeShannons: result.feeShannons ?? '0',
-          latencyMs: result.latencyMs ?? null,
-          error: success ? null : (result.failedError ?? 'Fiber payout failed'),
+          paymentHash: finalHash,
+          status: nextStatus,
+          feeShannons: result?.feeShannons ?? '0',
+          latencyMs: result?.latencyMs ?? null,
+          error: success
+            ? null
+            : (threwError ?? result?.failedError ?? 'Fiber payout did not confirm'),
         };
         this.db.savePayout(updated);
         if (success) {
@@ -2830,7 +2931,10 @@ export class TurnupService {
     }
   }
 
-  async retryPayout(payoutId: string): Promise<PayoutRecord> {
+  async retryPayout(
+    payoutId: string,
+    options: { confirmResend?: boolean } = {},
+  ): Promise<PayoutRecord> {
     const initial = this.db.getPayout(payoutId);
     if (!initial) throw new TurnupError(404, 'PAYOUT_NOT_FOUND', `Payout not found: ${payoutId}`);
     return this.withEventLock(initial.eventId, async () => {
@@ -2901,9 +3005,34 @@ export class TurnupService {
           this.applyPayoutSuccessAccounting(event, updated, previousStatus);
           return updated;
         }
+        if (existing && (existing.status === 'Inflight' || existing.status === 'Created')) {
+          throw new TurnupError(
+            409,
+            'PAYOUT_STILL_INFLIGHT',
+            `Payout ${payout.id} (${payout.paymentHash}) is still ${existing.status}; refusing duplicate send`,
+          );
+        }
+        if (!existing && payout.status === 'inflight' && !options.confirmResend) {
+          throw new TurnupError(
+            409,
+            'PAYOUT_OUTCOME_UNKNOWN',
+            `Payout ${payout.id} outcome is unknown; verify node status before setting confirmResend=true`,
+          );
+        }
+      } else if (payout.status === 'inflight' && !options.confirmResend) {
+        throw new TurnupError(
+          409,
+          'PAYOUT_OUTCOME_UNKNOWN',
+          `Payout ${payout.id} previously interrupted in flight with no hash; verify node status before setting confirmResend=true`,
+        );
       }
 
-      let result: Awaited<ReturnType<FiberEngine['sendPayout']>>;
+      const previousStatus = payout.status;
+      let dispatchedHash: Hex | null = payout.paymentHash;
+      this.db.savePayout({ ...payout, status: 'inflight', error: null });
+
+      let result: Awaited<ReturnType<FiberEngine['sendPayout']>> | null = null;
+      let threwError: string | null = null;
       try {
         result = await this.fiber.sendPayout({
           targetPubkey: payout.recipientPubkey,
@@ -2913,27 +3042,38 @@ export class TurnupService {
             '0x2': event.id,
             '0x3': payout.reason,
           },
+          onDispatched: (paymentHash) => {
+            dispatchedHash = paymentHash;
+            this.db.savePayout({
+              ...payout!,
+              paymentHash,
+              status: 'inflight',
+              error: null,
+            });
+          },
         });
       } catch (err) {
-        result = {
-          paymentHash: payout.paymentHash as Hex,
-          paymentPreimage: null,
-          status: 'Failed',
-          feeShannons: '0',
-          latencyMs: 0,
-          failedError: safeErrorMessage(err),
-        };
+        threwError = safeErrorMessage(err);
       }
       this.persistEngines();
-      const previousStatus = payout.status;
-      const success = result.status === 'Success';
+      const finalHash = (result?.paymentHash ?? dispatchedHash) as Hex | null;
+      const nextStatus: PayoutRecord['status'] = threwError
+        ? 'inflight'
+        : result!.status === 'Success'
+          ? 'success'
+          : result!.status === 'Failed'
+            ? 'failed'
+            : 'inflight';
+      const success = nextStatus === 'success';
       const updated: PayoutRecord = {
         ...payout,
-        paymentHash: (result.paymentHash ?? payout.paymentHash) as Hex | null,
-        status: success ? 'success' : 'failed',
-        feeShannons: result.feeShannons ?? '0',
-        latencyMs: result.latencyMs ?? null,
-        error: success ? null : (result.failedError ?? 'Fiber payout failed'),
+        paymentHash: finalHash,
+        status: nextStatus,
+        feeShannons: result?.feeShannons ?? '0',
+        latencyMs: result?.latencyMs ?? null,
+        error: success
+          ? null
+          : (threwError ?? result?.failedError ?? 'Fiber payout did not confirm'),
       };
       this.db.savePayout(updated);
       if (success) {
@@ -2962,6 +3102,7 @@ export class TurnupService {
             amountShannons: updated.amountShannons,
             reason: updated.reason,
             status: updated.status,
+            paymentHash: updated.paymentHash,
             error: updated.error,
           },
         );

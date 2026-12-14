@@ -685,6 +685,7 @@ export class LiveFiberEngine implements FiberEngine {
     targetPubkey: Hex;
     amountShannons: string;
     customRecords?: Record<string, string>;
+    onDispatched?: (paymentHash: Hex) => void;
   }): Promise<FiberPaymentResult> {
     const amount = BigInt(params.amountShannons);
     if (amount <= 0n) {
@@ -707,6 +708,7 @@ export class LiveFiberEngine implements FiberEngine {
     const startedAt = Date.now();
     let last = await this.hubClient.sendPayment(sendParams);
     const paymentHash = normalizeHex(last.payment_hash);
+    params.onDispatched?.(paymentHash);
     const deadline = startedAt + this.paymentPollTimeoutMs;
 
     while (last.status !== 'Success' && last.status !== 'Failed') {
@@ -714,14 +716,27 @@ export class LiveFiberEngine implements FiberEngine {
         return {
           paymentHash,
           paymentPreimage: null,
-          status: 'Failed',
+          status: 'Inflight',
           feeShannons: '0',
           latencyMs: Math.max(0, Date.now() - startedAt),
-          failedError: `Timed out waiting for payout payment ${paymentHash}`,
+          failedError: `Timed out waiting for payout payment ${paymentHash} (still inflight)`,
         };
       }
       await sleep(this.pollIntervalMs);
-      last = await this.hubClient.getPayment(paymentHash);
+      try {
+        last = await this.hubClient.getPayment(paymentHash);
+      } catch (err) {
+        return {
+          paymentHash,
+          paymentPreimage: null,
+          status: 'Inflight',
+          feeShannons: '0',
+          latencyMs: Math.max(0, Date.now() - startedAt),
+          failedError: `Poll error after dispatch for ${paymentHash}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        };
+      }
     }
 
     const status = normalizePaymentStatus(last.status);

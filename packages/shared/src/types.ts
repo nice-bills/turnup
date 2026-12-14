@@ -167,7 +167,7 @@ export interface PayoutRecord {
   reason: 'attendee_reward' | 'venue_recovery' | 'sponsor_bonus' | 'protocol_fee';
   amountShannons: string;
   paymentHash: Hex | null;
-  status: 'pending' | 'success' | 'failed';
+  status: 'pending' | 'inflight' | 'success' | 'failed';
   feeShannons: string;
   latencyMs: number | null;
   error: string | null;
@@ -317,6 +317,7 @@ export interface FiberEngine {
     targetPubkey: Hex;
     amountShannons: string;
     customRecords?: Record<string, string>;
+    onDispatched?: (paymentHash: Hex) => void;
   }): Promise<FiberPaymentResult>;
 
   /** Snapshot of all managed Fiber nodes & live channel balances for Inspector UI */

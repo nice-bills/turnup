@@ -93,6 +93,8 @@ class TestFiberEngine implements FiberEngine {
   createHoldDelayMs = 0;
   failNextHoldInvoiceCount = 0;
   payoutFailurePubkeys = new Set<Hex>();
+  deliverThenThrowPubkeys = new Set<Hex>();
+  throwBeforeDispatchPubkeys = new Set<Hex>();
   private invoiceCounter = 0;
   private payoutCounter = 0;
   readonly participants: DemoParticipant[] = [
@@ -130,6 +132,20 @@ class TestFiberEngine implements FiberEngine {
       role: 'attendee',
       pubkey: C_PUBKEY,
       ckbAddress: 'ckt1cara',
+    },
+    {
+      id: 'node_d1',
+      name: 'Dan',
+      role: 'attendee',
+      pubkey: D_PUBKEY,
+      ckbAddress: 'ckt1dan',
+    },
+    {
+      id: 'node_m1',
+      name: 'Mallory',
+      role: 'attendee',
+      pubkey: M_PUBKEY,
+      ckbAddress: 'ckt1mallory',
     },
   ];
 
@@ -253,14 +269,29 @@ class TestFiberEngine implements FiberEngine {
     targetPubkey: Hex;
     amountShannons: string;
     customRecords?: Record<string, string>;
+    onDispatched?: (paymentHash: Hex) => void;
   }): Promise<FiberPaymentResult> {
     this.payoutsSent.push({ ...params });
-    if (this.payoutFailurePubkeys.has(params.targetPubkey)) {
-      this.payoutFailurePubkeys.delete(params.targetPubkey);
-      throw new Error('No route to target peer');
+    if (this.throwBeforeDispatchPubkeys.has(params.targetPubkey)) {
+      this.throwBeforeDispatchPubkeys.delete(params.targetPubkey);
+      throw new Error('Transport dropped before dispatch confirmation');
     }
     this.payoutCounter++;
     const hash = `0x${this.payoutCounter.toString(16).padStart(64, 'f')}` as Hex;
+    params.onDispatched?.(hash);
+    if (this.payoutFailurePubkeys.has(params.targetPubkey)) {
+      this.payoutFailurePubkeys.delete(params.targetPubkey);
+      const failed: FiberPaymentResult = {
+        paymentHash: hash,
+        paymentPreimage: null,
+        status: 'Failed',
+        feeShannons: '0',
+        latencyMs: 12,
+        failedError: 'No route to target peer',
+      };
+      this.payments.set(hash, failed);
+      return failed;
+    }
     const result: FiberPaymentResult = {
       paymentHash: hash,
       paymentPreimage: null,
@@ -269,6 +300,10 @@ class TestFiberEngine implements FiberEngine {
       latencyMs: 21 + this.payoutCounter,
     };
     this.payments.set(hash, result);
+    if (this.deliverThenThrowPubkeys.has(params.targetPubkey)) {
+      this.deliverThenThrowPubkeys.delete(params.targetPubkey);
+      throw new Error('Poll RPC error after payment already succeeded');
+    }
     return result;
   }
 
@@ -426,10 +461,18 @@ async function rsvpAuto(
   eventId: string,
   index: 'a' | 'b' | 'c' | 'd' | 'm',
 ) {
+  const nodeMap = {
+    a: 'node_a1',
+    b: 'node_b1',
+    c: 'node_c1',
+    d: 'node_d1',
+    m: 'node_m1',
+  } as const;
   return ctx.service.rsvpForEvent({
     eventId,
     ...attendee(index),
-    autoPayFromNodeId: 'node_a1',
+    demoAdminVerified: true,
+    autoPayFromNodeId: nodeMap[index],
   });
 }
 
@@ -607,7 +650,12 @@ test('capacity waitlist, $0 early cancel with rsvpSecret, duplicate prevention, 
 
     // Duplicate active RSVP rejected (by normalized pubkey)
     await assert.rejects(
-      () => ctx.service.rsvpForEvent({ eventId: event.id, ...attendee('a') }),
+      () =>
+        ctx.service.rsvpForEvent({
+          eventId: event.id,
+          ...attendee('a'),
+          identityToken: aliceRes.identityToken,
+        }),
       (err: unknown) => err instanceof TurnupError && err.code === 'DUPLICATE_RSVP' && err.statusCode === 409,
     );
 
@@ -1093,6 +1141,7 @@ test('sponsor_boosted funded pool splits funded sponsor pool + forfeited stakes 
 test('reputation reaches VIP (0x deposit, no Hold Invoice) after 5 verified check-ins', async () => {
   const ctx = createContext();
   try {
+    let aliceIdentityToken: string | undefined;
     for (let i = 0; i < 5; i++) {
       const { event } = await createBasicEvent(ctx, {
         capacity: 2,
@@ -1100,6 +1149,7 @@ test('reputation reaches VIP (0x deposit, no Hold Invoice) after 5 verified chec
         title: `Event ${i + 1}`,
       });
       const res = await rsvpAuto(ctx, event.id, 'a');
+      if (i === 0) aliceIdentityToken = res.identityToken;
       assert.equal(res.rsvp.status, 'held');
       await checkInViaDoor(ctx, event.id, 'alice', res.rsvpSecret);
       await settleAtCutoff(ctx, event.id);
@@ -1121,6 +1171,7 @@ test('reputation reaches VIP (0x deposit, no Hold Invoice) after 5 verified chec
     const vipRes = await ctx.service.rsvpForEvent({
       eventId: vipEvent.id,
       ...attendee('a'),
+      identityToken: aliceIdentityToken,
     });
     assert.equal(vipRes.rsvp.status, 'vip_confirmed');
     assert.equal(vipRes.rsvp.reputationTier, 'vip');
@@ -1146,7 +1197,7 @@ test('reputation becomes Flaker (2x deposit) after repeated no-shows', async () 
   const ctx = createContext();
   try {
     const { event: event1 } = await createBasicEvent(ctx, { capacity: 2, stakeShannons: '1000', title: 'E1' });
-    await rsvpAuto(ctx, event1.id, 'b');
+    const bob1 = await rsvpAuto(ctx, event1.id, 'b');
     await settleAtCutoff(ctx, event1.id);
     let rep = ctx.service.getReputation('bob');
     assert.equal(rep.noShowCount, 1);
@@ -1168,6 +1219,7 @@ test('reputation becomes Flaker (2x deposit) after repeated no-shows', async () 
     const flakerRes = await ctx.service.rsvpForEvent({
       eventId: event3.id,
       ...attendee('b'),
+      identityToken: bob1.identityToken,
     });
     assert.equal(flakerRes.rsvp.status, 'pending_hold');
     assert.equal(flakerRes.rsvp.reputationTier, 'flaker');
@@ -1250,6 +1302,8 @@ test('HTTP server exposes REST endpoints, auth tokens, consistent errors, and li
   const server = createTurnupHttpServer(ctx.service, {
     sseKeepAliveMs: 500,
     sseBacklogLimit: 10,
+    demoMode: true,
+    adminToken: 'http-admin-secret',
   });
   let abortSse: AbortController | null = null;
 
@@ -1375,10 +1429,19 @@ test('HTTP server exposes REST endpoints, auth tokens, consistent errors, and li
     assert.ok(streamBuffer.includes('event: telemetry'));
     assert.match(streamBuffer, /\nid: \d+\n/);
 
-    // RSVP via REST
-    const rsvpRes = await fetch(`${base}/api/events/${eventId}/rsvp`, {
+    // RSVP via REST: autoPayFromNodeId requires admin token in demoMode
+    const unauthAutoPay = await fetch(`${base}/api/events/${eventId}/rsvp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...attendee('a'), autoPayFromNodeId: 'node_a1' }),
+    });
+    assert.equal(unauthAutoPay.status, 401);
+    const rsvpRes = await fetch(`${base}/api/events/${eventId}/rsvp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Admin-Token': 'http-admin-secret',
+      },
       body: JSON.stringify({ ...attendee('a'), autoPayFromNodeId: 'node_a1' }),
     });
     assert.equal(rsvpRes.status, 201);
@@ -1503,7 +1566,7 @@ test('HTTP server exposes REST endpoints, auth tokens, consistent errors, and li
       ckb: { mode: string };
     };
     assert.equal(inspectorBody.fiberMode, 'simulated');
-    assert.equal(inspectorBody.participants.length, 5);
+    assert.equal(inspectorBody.participants.length, 7);
     assert.equal('rpcUrl' in inspectorBody.participants[0]!, false);
     assert.equal(inspectorBody.ckb.mode, 'offline');
 
@@ -1650,7 +1713,10 @@ test('C1: unfunded sponsor_boosted pays zero sponsor bonus; only funded amount i
 
 test('C2: QR requires kiosk token, check-in requires rsvpSecret, nowMs ignored, time window enforced', async () => {
   const ctx = createContext();
-  const server = createTurnupHttpServer(ctx.service);
+  const server = createTurnupHttpServer(ctx.service, {
+    demoMode: true,
+    adminToken: 'c2-admin-secret',
+  });
   try {
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
     const { port } = server.address() as AddressInfo;
@@ -1677,7 +1743,10 @@ test('C2: QR requires kiosk token, check-in requires rsvpSecret, nowMs ignored, 
 
     const rsvpRes = await fetch(`${base}/api/events/${eventId}/rsvp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Admin-Token': 'c2-admin-secret',
+      },
       body: JSON.stringify({ ...attendee('a'), autoPayFromNodeId: 'node_a1' }),
     });
     const rsvpBody = (await rsvpRes.json()) as { rsvp: { id: string }; rsvpSecret: string };
@@ -2029,7 +2098,8 @@ test('C8: Mallory cannot spoof Alice VIP tier by reusing attendeeId with her own
       attendeeName: 'Mallory',
       attendeePubkey: M_PUBKEY,
       attendeeCkbAddress: 'ckt1mallory',
-      autoPayFromNodeId: 'node_a1',
+      demoAdminVerified: true,
+      autoPayFromNodeId: 'node_m1',
     });
     assert.equal(malloryRes.rsvp.status, 'held');
     assert.equal(malloryRes.rsvp.reputationTier, 'standard');
@@ -2151,5 +2221,180 @@ test('C10: restarting runtime on same SQLite file restores simulated Fiber + off
     if (rt1) await rt1.close().catch(() => {});
     if (rt2) await rt2.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// Round 2 Confirming Review Regressions (B1, B2, B3)
+// ============================================================================
+
+test('B1: public autoPayFromNodeId is blocked and demo node cannot pay for another pubkey', async () => {
+  const ctx = createContext();
+  const prodServer = createTurnupHttpServer(ctx.service, { demoMode: false });
+  const demoServer = createTurnupHttpServer(ctx.service, {
+    demoMode: true,
+    adminToken: 'b1-admin-token',
+  });
+  try {
+    await new Promise<void>((resolve) => prodServer.listen(0, '127.0.0.1', () => resolve()));
+    await new Promise<void>((resolve) => demoServer.listen(0, '127.0.0.1', () => resolve()));
+    const prodBase = `http://127.0.0.1:${(prodServer.address() as AddressInfo).port}`;
+    const demoBase = `http://127.0.0.1:${(demoServer.address() as AddressInfo).port}`;
+    const { event } = await createBasicEvent(ctx, { capacity: 3, stakeShannons: '1000' });
+
+    // Non-demo server rejects autoPayFromNodeId with 403
+    const prodAttempt = await fetch(`${prodBase}/api/events/${event.id}/rsvp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...attendee('b'), autoPayFromNodeId: 'node_b1' }),
+    });
+    assert.equal(prodAttempt.status, 403);
+
+    // Demo server without admin token rejects autoPayFromNodeId with 401
+    const unauthDemo = await fetch(`${demoBase}/api/events/${event.id}/rsvp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...attendee('b'), autoPayFromNodeId: 'node_b1' }),
+    });
+    assert.equal(unauthDemo.status, 401);
+
+    // Even with admin token, trying to spend Bob's node for Mallory's pubkey fails with 403
+    const mismatchAttempt = await fetch(`${demoBase}/api/events/${event.id}/rsvp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Admin-Token': 'b1-admin-token',
+      },
+      body: JSON.stringify({ ...attendee('m'), autoPayFromNodeId: 'node_b1' }),
+    });
+    assert.equal(mismatchAttempt.status, 403);
+    assert.equal(ctx.fiber.holdInvoiceCount, 0);
+  } finally {
+    await new Promise<void>((resolve) => {
+      prodServer.close(() => resolve());
+      prodServer.closeAllConnections?.();
+    });
+    await new Promise<void>((resolve) => {
+      demoServer.close(() => resolve());
+      demoServer.closeAllConnections?.();
+    });
+    ctx.db.close();
+  }
+});
+
+test('B2: Mallory cannot spoof Alice VIP pubkey without Alice identityToken; Alice stays unblocked', async () => {
+  const ctx = createContext();
+  try {
+    // First RSVP issues Alice her one-time identityToken
+    let aliceIdentityToken: string | undefined;
+    for (let i = 0; i < 5; i++) {
+      const { event } = await createBasicEvent(ctx, {
+        capacity: 2,
+        stakeShannons: '1000',
+        title: `VIP Build ${i}`,
+      });
+      const res = await ctx.service.rsvpForEvent({
+        eventId: event.id,
+        ...attendee('a'),
+        identityToken: aliceIdentityToken,
+        demoAdminVerified: true,
+        autoPayFromNodeId: 'node_a1',
+      });
+      if (i === 0) {
+        assert.ok(res.identityToken);
+        aliceIdentityToken = res.identityToken;
+      }
+      await checkInViaDoor(ctx, event.id, 'alice', res.rsvpSecret);
+      await settleAtCutoff(ctx, event.id);
+    }
+    assert.equal(ctx.service.getReputation(A_PUBKEY).tier, 'vip');
+
+    const { event } = await createBasicEvent(ctx, { capacity: 2, stakeShannons: '1000', title: 'VIP Event' });
+
+    // Mallory tries to RSVP using Alice's VIP pubkey without Alice's identityToken -> 403
+    await assert.rejects(
+      () =>
+        ctx.service.rsvpForEvent({
+          eventId: event.id,
+          attendeeId: 'mallory',
+          attendeeName: 'Mallory',
+          attendeePubkey: A_PUBKEY,
+          attendeeCkbAddress: 'ckt1mallory',
+        }),
+      (err: unknown) => err instanceof TurnupError && err.statusCode === 403 && err.code === 'PUBKEY_OWNERSHIP_REQUIRED',
+    );
+
+    // Alice proves ownership with her identityToken and gets her 0x VIP seat cleanly
+    const aliceVip = await ctx.service.rsvpForEvent({
+      eventId: event.id,
+      ...attendee('a'),
+      identityToken: aliceIdentityToken,
+    });
+    assert.equal(aliceVip.rsvp.status, 'vip_confirmed');
+    assert.equal(aliceVip.rsvp.requiredStakeShannons, '0');
+  } finally {
+    ctx.db.close();
+  }
+});
+
+test('B3: payout deliver-then-throw and throw-before-dispatch never double-pay on retry', async () => {
+  const ctx = createContext();
+  try {
+    // Part 1: Payment is dispatched & delivered, then poll throws -> status stays inflight with hash;
+    // retryPayout checks getPaymentStatus(hash) and confirms Success WITHOUT re-sending!
+    const { event: e1 } = await createBasicEvent(ctx, {
+      capacity: 2,
+      stakeShannons: '1000',
+      splitMode: 'attendee_pool',
+    });
+    const alice1 = await rsvpAuto(ctx, e1.id, 'a');
+    await rsvpAuto(ctx, e1.id, 'b');
+    await checkInViaDoor(ctx, e1.id, 'alice', alice1.rsvpSecret);
+
+    ctx.fiber.deliverThenThrowPubkeys.add(A_PUBKEY);
+    await settleAtCutoff(ctx, e1.id);
+
+    const p1 = ctx.db.listPayoutsByEvent(e1.id)[0]!;
+    assert.equal(p1.status, 'inflight');
+    assert.ok(p1.paymentHash);
+    assert.equal(ctx.fiber.payoutsSent.length, 1);
+
+    const confirmed = await ctx.service.retryPayout(p1.id);
+    assert.equal(confirmed.status, 'success');
+    // Still only 1 sendPayout call ever made!
+    assert.equal(ctx.fiber.payoutsSent.length, 1);
+
+    // Part 2: Transport drops BEFORE hash is returned -> payout stays inflight with null hash;
+    // retryPayout refuses blind double-send (409 PAYOUT_OUTCOME_UNKNOWN) unless confirmResend=true
+    const { event: e2 } = await createBasicEvent(ctx, {
+      capacity: 2,
+      stakeShannons: '1000',
+      splitMode: 'attendee_pool',
+      title: 'Drop Before Dispatch',
+    });
+    const alice2 = await rsvpAuto(ctx, e2.id, 'a');
+    await rsvpAuto(ctx, e2.id, 'b');
+    await checkInViaDoor(ctx, e2.id, 'alice', alice2.rsvpSecret);
+
+    ctx.fiber.throwBeforeDispatchPubkeys.add(A_PUBKEY);
+    await settleAtCutoff(ctx, e2.id);
+
+    const p2 = ctx.db.listPayoutsByEvent(e2.id)[0]!;
+    assert.equal(p2.status, 'inflight');
+    assert.equal(p2.paymentHash, null);
+    assert.equal(ctx.fiber.payoutsSent.length, 2);
+
+    await assert.rejects(
+      () => ctx.service.retryPayout(p2.id),
+      (err: unknown) => err instanceof TurnupError && err.statusCode === 409 && err.code === 'PAYOUT_OUTCOME_UNKNOWN',
+    );
+    assert.equal(ctx.fiber.payoutsSent.length, 2);
+
+    // Explicit host confirmResend after checking node logs succeeds once
+    const resent = await ctx.service.retryPayout(p2.id, { confirmResend: true });
+    assert.equal(resent.status, 'success');
+    assert.equal(ctx.fiber.payoutsSent.length, 3);
+  } finally {
+    ctx.db.close();
   }
 });

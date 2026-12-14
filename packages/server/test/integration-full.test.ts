@@ -10,6 +10,7 @@ test('full cross-package core integration: @turnup/shared + @turnup/fiber + @tur
     dbPath: ':memory:',
     simulatedFiberOptions: { currency: 'Fibt' },
     ckbOptions: { mode: 'offline' },
+    httpOptions: { demoMode: true, adminToken: 'integration-admin-secret' },
     holdSweepIntervalMs: 60_000,
   });
 
@@ -76,7 +77,10 @@ test('full cross-package core integration: @turnup/shared + @turnup/fiber + @tur
     for (const person of [alice, bob, charlie]) {
       const rsvpRes = await fetch(`${baseUrl}/api/events/${event.id}/rsvp`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          'X-Admin-Token': 'integration-admin-secret',
+        },
         body: JSON.stringify({
           attendeeId: person.id,
           attendeeName: person.name,

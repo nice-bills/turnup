@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS reputation (
   tier TEXT NOT NULL DEFAULT 'standard',
   stake_multiplier INTEGER NOT NULL DEFAULT 1,
   ckb_reputation_tx_hash TEXT,
+  identity_token_hash TEXT,
   updated_at INTEGER NOT NULL
 );
 
@@ -386,6 +387,7 @@ export class TurnupDatabase {
     this.ensureColumn('rsvps', 'rsvp_secret_hash', "rsvp_secret_hash TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('rsvps', 'hold_deadline_at', 'hold_deadline_at INTEGER');
     this.ensureColumn('rsvps', 'reputation_applied', 'reputation_applied INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('reputation', 'identity_token_hash', 'identity_token_hash TEXT');
   }
 
   close(): void {
@@ -782,6 +784,19 @@ export class TurnupDatabase {
       .prepare('SELECT * FROM reputation WHERE attendee_id = ? ORDER BY updated_at DESC LIMIT 1')
       .get(attendeeId) as Row | undefined;
     return row ? mapReputation(row) : null;
+  }
+
+  getIdentityTokenHash(attendeePubkey: string): Hex | null {
+    const row = this.db
+      .prepare('SELECT identity_token_hash FROM reputation WHERE attendee_pubkey = ?')
+      .get(attendeePubkey.toLowerCase()) as Row | undefined;
+    return row ? (asNullableString(row.identity_token_hash) as Hex | null) : null;
+  }
+
+  setIdentityTokenHash(attendeePubkey: string, tokenHash: Hex): void {
+    this.db
+      .prepare('UPDATE reputation SET identity_token_hash = ? WHERE attendee_pubkey = ?')
+      .run(tokenHash, attendeePubkey.toLowerCase());
   }
 
   listReputation(): ReputationRecord[] {

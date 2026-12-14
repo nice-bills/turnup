@@ -452,6 +452,7 @@ export class SimulatedFiberEngine implements FiberEngine {
     targetPubkey: Hex;
     amountShannons: string;
     customRecords?: Record<string, string>;
+    onDispatched?: (paymentHash: Hex) => void;
   }): Promise<FiberPaymentResult> {
     const startedAt = Date.now();
     const amount = BigInt(params.amountShannons);
@@ -461,6 +462,7 @@ export class SimulatedFiberEngine implements FiberEngine {
       );
     }
     const { paymentHash, paymentPreimage } = generateHoldSecret();
+    params.onDispatched?.(paymentHash);
     const targetKey = normalizeHex(params.targetPubkey).toLowerCase();
     let target: SimNode | undefined;
     for (const node of this.nodes.values()) {

@@ -481,13 +481,38 @@ export function createTurnupHttpServer(
     ) {
       const eventId = segments[2]!;
       const body = await readJsonBody(req, maxBodyBytes);
+      const requestedAutoPay = asStringOrUndefined(body.autoPayFromNodeId);
+      let demoAdminVerified = false;
+      if (requestedAutoPay) {
+        if (!demoMode) {
+          throw new TurnupError(
+            403,
+            'DEMO_MODE_DISABLED',
+            'autoPayFromNodeId requires TURNUP_DEMO_MODE=1',
+          );
+        }
+        if (!adminToken || !constantTimeEquals(auth.adminToken, adminToken)) {
+          throw new TurnupError(
+            401,
+            'UNAUTHORIZED',
+            'Valid admin token required to use demo autoPayFromNodeId',
+          );
+        }
+        demoAdminVerified = true;
+      }
+      const identityToken =
+        asStringOrUndefined(body.identityToken) ??
+        headerValue(req, 'x-identity-token') ??
+        undefined;
       const input: RsvpForEventInput = {
         eventId,
         attendeeId: getString(body, 'attendeeId'),
         attendeeName: getString(body, 'attendeeName'),
         attendeePubkey: getString(body, 'attendeePubkey') as RsvpForEventInput['attendeePubkey'],
         attendeeCkbAddress: getString(body, 'attendeeCkbAddress'),
-        autoPayFromNodeId: asStringOrUndefined(body.autoPayFromNodeId),
+        identityToken,
+        demoAdminVerified,
+        autoPayFromNodeId: requestedAutoPay,
       };
       const result = await service.rsvpForEvent(input);
       sendJson(res, 201, result);
@@ -670,8 +695,10 @@ export function createTurnupHttpServer(
       const payoutId = segments[2]!;
       const ownerEventId = service.getPayoutOwnerEventId(payoutId);
       requireHostEvent(ownerEventId, auth);
-      await readJsonBody(req, maxBodyBytes);
-      const payout = await service.retryPayout(payoutId);
+      const body = await readJsonBody(req, maxBodyBytes);
+      const payout = await service.retryPayout(payoutId, {
+        confirmResend: body.confirmResend === true,
+      });
       sendJson(res, 200, { payout });
       return;
     }
