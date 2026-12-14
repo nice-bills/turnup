@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+data/
+fnn-bin/
+nodes.*.json
+packages/ckb/contracts/turnup-registry/target/
+*.log
