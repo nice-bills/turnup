@@ -413,6 +413,7 @@ export class LiveCkbClient implements CkbClient {
   private readonly clientOwner: ccc.Owner<ccc.ClientPublicTestnet>;
   private readonly client: ccc.ClientPublicTestnet;
   private signer?: ccc.SignerCkbPrivateKey;
+  private txChain: Promise<unknown> = Promise.resolve();
 
   private readonly eventDataByEventId = new Map<string, { bytes: Uint8Array; txHash: Hex }>();
   private readonly eventDataByTxHash = new Map<string, Uint8Array>();
@@ -429,7 +430,7 @@ export class LiveCkbClient implements CkbClient {
       options.rpcUrl ??
       process.env.TURNUP_CKB_RPC_URL ??
       DEFAULT_TESTNET_RPC_URL;
-    this.waitForConfirmationMs = options.waitForConfirmationMs ?? 30_000;
+    this.waitForConfirmationMs = options.waitForConfirmationMs ?? 60_000;
     this.deploymentConfig =
       options.deploymentConfig !== undefined
         ? options.deploymentConfig
@@ -484,7 +485,25 @@ export class LiveCkbClient implements CkbClient {
     return ccc.hexFrom(lock.hash()).toLowerCase() as Hex;
   }
 
-  private async submitCellTransaction(params: {
+  /** Serialize all deployer wallet transactions to prevent UTXO double-spend races. */
+  private enqueueTx<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.txChain.then(fn, fn);
+    this.txChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private submitCellTransaction(params: {
+    cellDataHex: Hex;
+    typeArgsHex?: Hex;
+    previousOutPoint?: { txHash: Hex; index: number } | null;
+  }): Promise<{ txHash: Hex; blockNumber?: string }> {
+    return this.enqueueTx(() => this.submitCellTransactionSerial(params));
+  }
+
+  private async submitCellTransactionSerial(params: {
     cellDataHex: Hex;
     typeArgsHex?: Hex;
     previousOutPoint?: { txHash: Hex; index: number } | null;

@@ -1,6 +1,6 @@
 # Turnup Core (Phase 1) Complete Handoff
 
-Status: **Core complete, dual-reviewed (Round 1 + Confirming Round 2 by Claude Opus 5.5, all C1-C11 and B1-B3 closed), 71/71 tests passing, and 100% live-proven on public CKB Testnet + 5-node funded `fnn v0.10.1` Fiber channels.**
+Status: **Core complete, dual-reviewed (Round 1 + Confirming Round 2 by Claude Opus 5.5, all C1-C11 and B1-B3 closed), 72/72 tests passing, and 100% live-proven end-to-end (`@turnup/server` HTTP API + 5-node funded `fnn v0.10.1` Fiber channels + public CKB Testnet CKB-VM contract running together).**
 
 ## Live Public CKB Testnet & Fiber Proofs
 - **Deployed RISC-V Type Script (`turnup-registry`, 5,472 bytes, `data2`, immutable lock):**
@@ -16,6 +16,11 @@ Status: **Core complete, dual-reviewed (Round 1 + Confirming Round 2 by Claude O
   - 4 dual-funded `ChannelReady` Testnet channels (`host`, `alice`, `bob`, `charlie` <-> `hub`), 400 CKB spendable each side.
   - Alice Hold Invoice paid (`Received`) -> `cancel_invoice` in **3ms** with **$0.00 fee** exact rollback (`400 -> 400 CKB`).
   - Bob Hold Invoice paid (`Received`) -> `settle_invoice(preimage)` in **2ms** (`Paid`) -> Hub -> Alice keysend payout with `custom_records` in **112ms** (`fee=0`, `0xa85bf33fb846ca1aa317d3342c88c6b29fb954654e89fc6ba003d4226c8b10f3`, Alice `400 -> 410 CKB`, Bob `400 -> 390 CKB`).
+
+- **Full Live End-to-End Server Proof ([prove-live-e2e.mjs](/home/bills/code/turnup/scripts/prove-live-e2e.mjs)):**
+  - Single `@turnup/server` HTTP instance wired simultaneously to live 5-node Testnet `fnn v0.10.1` cluster + public CKB Testnet `turnup-registry` contract.
+  - Flow A (`attendee_pool`): Event Anchor (`0xb9d86193f9acab8008cd44be7f5a64456067e58e856e1233eb542083690c7303`) -> Alice & Bob live Fiber holds + Charlie waitlist -> Alice rotating QR check-in ($0 Fiber cancel) -> Settle Bob no-show + 116ms keysend payout to Alice (`+5 CKB` / `-5 CKB` exact) -> Alice Reputation TX (`0x01dc6c0a551cdce4cf672c7f3dfee257266b96ac813016010b6060ba9f17172c`) + Bob Reputation TX (`0x59a8df5a81ab76121c2b7b9b22faaf23e3515a8263534876253972d5f4948cec`) + Event Finalize TX (`0x0e0d2c3160a24eab0b5e6e6796b5cbf927642dd1742d49e1fa26aff2506fdc86`) + Merkle inclusion proof verified.
+  - Flow B (`sponsor_boosted`): Event Anchor (`0x7eed9e0ea3e2bdc366054eebf8c1893f299f3152bb3f9e1e2aefd2710930ebb0`) -> live standard Fiber invoice sponsor funding (5 CKB) -> Charlie early cancel ($0 Fiber cancel + Alice auto-promoted from waitlist with live Hold Invoice).
 
 ## Packages
 - `@turnup/shared` ([packages/shared](/home/bills/code/turnup/packages/shared)): Domain types, strict 33-byte compressed pubkey validation, strict `sha256Hex`, 10-second rotating HMAC-SHA256 QR, collision-free binary Merkle tree + verifiable inclusion proofs. (6/6 tests)

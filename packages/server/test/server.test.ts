@@ -2398,3 +2398,87 @@ test('B3: payout deliver-then-throw and throw-before-dispatch never double-pay o
     ctx.db.close();
   }
 });
+
+test('HTTP sponsor/fund payerNodeId requires demoMode + adminToken, and checkin accepts X-Rsvp-Secret header', async () => {
+  const ctx = createContext();
+  const nonDemoServer = createTurnupHttpServer(ctx.service, { demoMode: false });
+  const demoServer = createTurnupHttpServer(ctx.service, {
+    demoMode: true,
+    adminToken: 'admin-secret-xyz',
+  });
+  try {
+    await new Promise<void>((resolve) => nonDemoServer.listen(0, '127.0.0.1', () => resolve()));
+    await new Promise<void>((resolve) => demoServer.listen(0, '127.0.0.1', () => resolve()));
+    const nonDemoBase = `http://127.0.0.1:${(nonDemoServer.address() as AddressInfo).port}`;
+    const demoBase = `http://127.0.0.1:${(demoServer.address() as AddressInfo).port}`;
+
+    const { event, hostToken, kioskToken } = await createBasicEvent(ctx, {
+      splitMode: 'sponsor_boosted',
+      sponsorPoolShannons: '500',
+      stakeShannons: '100',
+      capacity: 2,
+    });
+
+    // Non-demo server blocks payerNodeId even with valid hostToken
+    const nonDemoRes = await fetch(`${nonDemoBase}/api/events/${event.id}/sponsor/fund`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Host-Token': hostToken },
+      body: JSON.stringify({ payerNodeId: 'alice' }),
+    });
+    assert.equal(nonDemoRes.status, 403);
+
+    // Demo server blocks payerNodeId without admin token
+    const noAdminRes = await fetch(`${demoBase}/api/events/${event.id}/sponsor/fund`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Host-Token': hostToken },
+      body: JSON.stringify({ payerNodeId: 'alice' }),
+    });
+    assert.equal(noAdminRes.status, 401);
+
+    // Demo server allows payerNodeId with hostToken + adminToken
+    const okSponsorRes = await fetch(`${demoBase}/api/events/${event.id}/sponsor/fund`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Host-Token': hostToken,
+        'X-Admin-Token': 'admin-secret-xyz',
+      },
+      body: JSON.stringify({ payerNodeId: 'host' }),
+    });
+    assert.equal(okSponsorRes.status, 200);
+    const sponsorJson = (await okSponsorRes.json()) as { funded: boolean };
+    assert.equal(sponsorJson.funded, true);
+
+    // Check-in accepts X-Rsvp-Secret header (not only body.rsvpSecret)
+    const aliceRsvp = await rsvpAuto(ctx, event.id, 'a');
+    ctx.clock.now = event.startsAt;
+    const qrRes = await fetch(`${demoBase}/api/events/${event.id}/qr`, {
+      headers: { 'X-Kiosk-Token': kioskToken },
+    });
+    const qrJson = (await qrRes.json()) as { qr: { token: string } };
+    const checkinRes = await fetch(`${demoBase}/api/events/${event.id}/checkin`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Rsvp-Secret': aliceRsvp.rsvpSecret,
+      },
+      body: JSON.stringify({
+        rsvpId: aliceRsvp.rsvp.id,
+        qrToken: qrJson.qr.token,
+      }),
+    });
+    assert.equal(checkinRes.status, 200);
+    const checkinJson = (await checkinRes.json()) as { rsvp: { status: string } };
+    assert.equal(checkinJson.rsvp.status, 'checked_in');
+  } finally {
+    await new Promise<void>((resolve) => {
+      nonDemoServer.close(() => resolve());
+      nonDemoServer.closeAllConnections?.();
+    });
+    await new Promise<void>((resolve) => {
+      demoServer.close(() => resolve());
+      demoServer.closeAllConnections?.();
+    });
+    ctx.db.close();
+  }
+});

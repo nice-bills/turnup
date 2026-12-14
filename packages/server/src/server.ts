@@ -25,7 +25,7 @@ function setCorsHeaders(res: ServerResponse): void {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, Accept, Last-Event-ID, X-Host-Token, X-Kiosk-Token, X-Admin-Token, X-Rsvp-Secret',
+    'Content-Type, Authorization, Accept, Last-Event-ID, X-Host-Token, X-Kiosk-Token, X-Admin-Token, X-Rsvp-Secret, X-Identity-Token',
   );
   res.setHeader('Access-Control-Max-Age', '86400');
 }
@@ -464,8 +464,25 @@ export function createTurnupHttpServer(
       const eventId = segments[2]!;
       requireHostEvent(eventId, auth);
       const body = await readJsonBody(req, maxBodyBytes);
+      const requestedPayerNodeId = asStringOrUndefined(body.payerNodeId);
+      if (requestedPayerNodeId) {
+        if (!demoMode) {
+          throw new TurnupError(
+            403,
+            'DEMO_MODE_DISABLED',
+            'payerNodeId requires TURNUP_DEMO_MODE=1',
+          );
+        }
+        if (!adminToken || !constantTimeEquals(auth.adminToken, adminToken)) {
+          throw new TurnupError(
+            401,
+            'UNAUTHORIZED',
+            'Valid admin token required to use demo payerNodeId',
+          );
+        }
+      }
       const result = await service.fundSponsorPool(eventId, {
-        payerNodeId: asStringOrUndefined(body.payerNodeId),
+        payerNodeId: requestedPayerNodeId,
       });
       sendJson(res, 200, result);
       return;
@@ -595,7 +612,10 @@ export function createTurnupHttpServer(
         attendeeId: asStringOrUndefined(body.attendeeId),
         rsvpId: asStringOrUndefined(body.rsvpId),
         qrToken: getString(body, 'qrToken'),
-        rsvpSecret: asStringOrUndefined(body.rsvpSecret),
+        rsvpSecret:
+          asStringOrUndefined(body.rsvpSecret) ??
+          headerValue(req, 'x-rsvp-secret') ??
+          undefined,
         hostOverride: overrideAuth,
       };
       const result = await service.checkInAttendee(input);
