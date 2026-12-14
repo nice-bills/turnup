@@ -1,0 +1,21 @@
+[package]
+name = "turnup-registry"
+version = "0.1.0"
+edition = "2021"
+description = "Turnup CKB Type Script: Event Commitment & Portable Show-Up Score Reputation Cells"
+license = "MIT"
+
+[lib]
+name = "turnup_registry"
+path = "src/lib.rs"
+
+[[bin]]
+name = "turnup-registry"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

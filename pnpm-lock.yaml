@@ -32,6 +32,12 @@ importers:
 
   packages/server:
     dependencies:
+      '@turnup/ckb':
+        specifier: workspace:*
+        version: link:../ckb
+      '@turnup/fiber':
+        specifier: workspace:*
+        version: link:../fiber
       '@turnup/shared':
         specifier: workspace:*
         version: link:../shared
