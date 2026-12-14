@@ -256,6 +256,35 @@ test('Event validation rejects zero merkle on settle, nonzero merkle on create a
     () => validateEventFinalization(open, { ...settled, hostPubkeyHash: MERKLE_ROOT }),
     /Immutable/i,
   );
+
+  // checkedInCount + noShowCount > capacity must fail
+  assert.throws(
+    () =>
+      validateEventFinalization(open, {
+        ...settled,
+        checkedInCount: 40,
+        noShowCount: 11,
+      }),
+    /AttendanceExceedsCapacity|exceeds capacity/i,
+  );
+  // ...even when each individual count is within capacity
+  assert.throws(
+    () =>
+      validateEventFinalization(open, {
+        ...settled,
+        checkedInCount: 45,
+        noShowCount: 11,
+      }),
+    /exceeds capacity/i,
+  );
+  // Sum exactly equal to capacity is accepted
+  assert.doesNotThrow(() =>
+    validateEventFinalization(open, {
+      ...settled,
+      checkedInCount: 40,
+      noShowCount: 10,
+    }),
+  );
 });
 
 test('Reputation validation rejects monotonicity violations and attendee hash changes', () => {
@@ -418,6 +447,101 @@ test('OfflineCkbClient full lifecycle: anchor, finalize, update reputation', asy
   assert.equal(status.contractDeployed, false);
   assert.equal(status.contractCodeHash, client.contractCodeHash);
   assert.equal(status.deployerAddress, null);
+});
+
+test('OfflineCkbClient rejects finalization when attendance exceeds capacity', async () => {
+  const client = new OfflineCkbClient();
+  const anchor = await client.anchorEvent({
+    eventId: EVENT_ID,
+    hostPubkey: HOST_PUBKEY,
+    stakeShannons: '10000000000',
+    splitMode: 'attendee_pool',
+    checkinCutoffAt: 1_800_000_000_000,
+    capacity: 2,
+  });
+  await assert.rejects(
+    client.finalizeEventProof({
+      eventId: EVENT_ID,
+      previousTxHash: anchor.txHash,
+      attendanceMerkleRoot: MERKLE_ROOT,
+      checkedInCount: 2,
+      noShowCount: 1,
+      totalDistributedShannons: '10000000000',
+    }),
+    /capacity/i,
+  );
+});
+
+test('OfflineCkbClient exportState/importState preserves events and reputation monotonicity across restart', async () => {
+  const original = new OfflineCkbClient();
+  const anchor = await original.anchorEvent({
+    eventId: EVENT_ID,
+    hostPubkey: HOST_PUBKEY,
+    stakeShannons: '10000000000',
+    splitMode: 'venue_recovery',
+    checkinCutoffAt: 1_800_000_000_000,
+    capacity: 25,
+  });
+  const repCreate = await original.updateReputation({
+    attendeePubkey: ATTENDEE_PUBKEY,
+    attendedCount: 2,
+    noShowCount: 1,
+    reliabilityScore: 67,
+    lastEventId: 'evt_restart_001',
+  });
+  const exported = original.exportState();
+  assert.equal(typeof exported, 'string');
+  const parsed = JSON.parse(exported) as Record<string, unknown>;
+  assert.ok(parsed.eventsByEventId && parsed.eventsByTxHash && parsed.reputationsByAttendee);
+
+  const restored = new OfflineCkbClient();
+  restored.importState(exported);
+
+  // Previously anchored event cell can still be finalized after restart.
+  const finalize = await restored.finalizeEventProof({
+    eventId: EVENT_ID,
+    previousTxHash: anchor.txHash,
+    attendanceMerkleRoot: MERKLE_ROOT,
+    checkedInCount: 1,
+    noShowCount: 1,
+    totalDistributedShannons: '10000000000',
+  });
+  const settled = decodeEventCellData(finalize.cellDataHex);
+  assert.equal(settled.status, STATUS_SETTLED);
+  assert.equal(settled.attendanceMerkleRoot, MERKLE_ROOT);
+
+  // Reputation monotonicity is preserved: cannot erase the prior no-show.
+  await assert.rejects(
+    restored.updateReputation({
+      attendeePubkey: ATTENDEE_PUBKEY,
+      attendedCount: 2,
+      noShowCount: 0,
+      reliabilityScore: 100,
+      lastEventId: 'evt_restart_002',
+    }),
+    /monotonically/i,
+  );
+
+  // Valid update continues from the restored reputation baseline.
+  const repUpdate = await restored.updateReputation({
+    attendeePubkey: ATTENDEE_PUBKEY,
+    attendedCount: 3,
+    noShowCount: 2,
+    reliabilityScore: 60,
+    lastEventId: 'evt_restart_003',
+  });
+  const rep = decodeReputationCellData(repUpdate.cellDataHex);
+  assert.equal(rep.attendedCount, 3);
+  assert.equal(rep.noShowCount, 2);
+  assert.notEqual(repUpdate.txHash, repCreate.txHash);
+
+  // Inspect helper decodes both cell kinds.
+  const inspectedEvent = restored.inspectCell(anchor.txHash);
+  assert.equal(inspectedEvent.kind, 'event');
+  assert.equal(inspectedEvent.event?.eventIdHash, sha256Hex(EVENT_ID));
+  const inspectedRep = restored.inspectCell(repUpdate.txHash);
+  assert.equal(inspectedRep.kind, 'reputation');
+  assert.equal(inspectedRep.reputation?.attendeePubkeyHash, sha256Hex(ATTENDEE_PUBKEY));
 });
 
 function decodeEventCellDataHexForTest(hex: string) {

@@ -10,6 +10,7 @@ test('full cross-package core integration: @turnup/shared + @turnup/fiber + @tur
     dbPath: ':memory:',
     simulatedFiberOptions: { currency: 'Fibt' },
     ckbOptions: { mode: 'offline' },
+    holdSweepIntervalMs: 60_000,
   });
 
   await new Promise<void>((resolve) => runtime.server.listen(0, '127.0.0.1', resolve));
@@ -17,7 +18,6 @@ test('full cross-package core integration: @turnup/shared + @turnup/fiber + @tur
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
   try {
-    // 1. Inspect participants and initial balances from real SimulatedFiberEngine
     const inspectorRes = await fetch(`${baseUrl}/api/inspector`);
     assert.equal(inspectorRes.status, 200);
     const inspector = (await inspectorRes.json()) as {
@@ -41,7 +41,7 @@ test('full cross-package core integration: @turnup/shared + @turnup/fiber + @tur
       inspector.cluster.find((n) => n.nodeId === 'charlie')!.localBalanceShannons,
     );
 
-    // 2. Create Event via REST -> anchored on CKB L1 client
+    const now = Date.now();
     const stake = (100n * SHANNONS_PER_CKB).toString();
     const createRes = await fetch(`${baseUrl}/api/events`, {
       method: 'POST',
@@ -56,16 +56,23 @@ test('full cross-package core integration: @turnup/shared + @turnup/fiber + @tur
         capacity: 3,
         stakeShannons: stake,
         splitMode: 'attendee_pool',
+        startsAt: now - 60_000,
+        checkinCutoffAt: now + 2 * 60 * 60 * 1000,
+        earlyCancelDeadlineAt: now + 60 * 60 * 1000,
       }),
     });
     assert.equal(createRes.status, 201);
-    const { event } = (await createRes.json()) as {
+    const { event, hostToken, kioskToken } = (await createRes.json()) as {
       event: { id: string; ckbCreateTxHash: `0x${string}` };
+      hostToken: string;
+      kioskToken: string;
     };
     assert.equal('qrSecret' in event, false);
+    assert.equal('hostTokenHash' in event, false);
     assert.match(event.ckbCreateTxHash, /^0x[0-9a-f]{64}$/);
+    assert.ok(hostToken && kioskToken);
 
-    // 3. Alice, Bob, Charlie RSVP & lock real Hold Invoices from their Fiber nodes
+    const secrets = new Map<string, string>();
     for (const person of [alice, bob, charlie]) {
       const rsvpRes = await fetch(`${baseUrl}/api/events/${event.id}/rsvp`, {
         method: 'POST',
@@ -79,19 +86,26 @@ test('full cross-package core integration: @turnup/shared + @turnup/fiber + @tur
         }),
       });
       assert.equal(rsvpRes.status, 201);
-      const { rsvp } = (await rsvpRes.json()) as { rsvp: { status: string; invoiceStatus: string } };
+      const { rsvp, rsvpSecret } = (await rsvpRes.json()) as {
+        rsvp: { status: string; invoiceStatus: string };
+        rsvpSecret: string;
+      };
       assert.equal(rsvp.status, 'held');
       assert.equal(rsvp.invoiceStatus, 'Received');
+      secrets.set(person.id, rsvpSecret);
     }
 
-    // Verify TLCs are locked in Fiber cluster balances (available reduced by 100 CKB, pending = 100 CKB)
     const duringHold = await runtime.fiber.getClusterSnapshot();
     const aliceHeld = duringHold.find((n) => n.nodeId === 'alice')!;
     assert.equal(BigInt(aliceHeld.localBalanceShannons), initialAliceBal - BigInt(stake));
     assert.equal(BigInt(aliceHeld.pendingHoldShannons), BigInt(stake));
 
-    // 4. Alice and Bob check in at the door via rotating QR -> Hold Invoices cancelled at $0 fee
-    const qrRes = await fetch(`${baseUrl}/api/events/${event.id}/qr`);
+    // QR requires kiosk/host token
+    const publicQr = await fetch(`${baseUrl}/api/events/${event.id}/qr`);
+    assert.equal(publicQr.status, 401);
+    const qrRes = await fetch(`${baseUrl}/api/events/${event.id}/qr`, {
+      headers: { 'X-Kiosk-Token': kioskToken },
+    });
     const { qr } = (await qrRes.json()) as { qr: { encoded: string } };
 
     for (const person of [alice, bob]) {
@@ -100,6 +114,7 @@ test('full cross-package core integration: @turnup/shared + @turnup/fiber + @tur
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           attendeeId: person.id,
+          rsvpSecret: secrets.get(person.id),
           qrToken: qr.encoded,
         }),
       });
@@ -109,7 +124,6 @@ test('full cross-package core integration: @turnup/shared + @turnup/fiber + @tur
       assert.equal(rsvp.invoiceStatus, 'Cancelled');
     }
 
-    // Alice's full balance restored immediately at $0 fee!
     const afterCheckIn = await runtime.fiber.getClusterSnapshot();
     assert.equal(
       BigInt(afterCheckIn.find((n) => n.nodeId === 'alice')!.localBalanceShannons),
@@ -117,11 +131,23 @@ test('full cross-package core integration: @turnup/shared + @turnup/fiber + @tur
     );
     assert.equal(afterCheckIn.find((n) => n.nodeId === 'alice')!.pendingHoldShannons, '0');
 
-    // 5. Close & Settle Event -> Charlie's 100 CKB hold settles & splits 50/50 to Alice & Bob!
-    const settleRes = await fetch(`${baseUrl}/api/events/${event.id}/settle`, {
+    // Fast-forward service clock past cutoff to settle
+    runtime.service.setClockOffset(now + 2 * 60 * 60 * 1000 + 1000 - Date.now());
+
+    const unauthSettle = await fetch(`${baseUrl}/api/events/${event.id}/settle`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({}),
+      body: '{}',
+    });
+    assert.equal(unauthSettle.status, 401);
+
+    const settleRes = await fetch(`${baseUrl}/api/events/${event.id}/settle`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${hostToken}`,
+      },
+      body: '{}',
     });
     assert.equal(settleRes.status, 200);
     const settled = (await settleRes.json()) as {
@@ -133,6 +159,7 @@ test('full cross-package core integration: @turnup/shared + @turnup/fiber + @tur
         attendanceMerkleRoot: `0x${string}`;
       };
       rsvps: Array<{
+        id: string;
         attendeeId: string;
         status: string;
         paymentHash: `0x${string}` | null;
@@ -152,7 +179,13 @@ test('full cross-package core integration: @turnup/shared + @turnup/fiber + @tur
     assert.ok(charlieRsvp.revealedPreimage);
     assert.equal(verifyPreimage(charlieRsvp.revealedPreimage, charlieRsvp.paymentHash!), true);
 
-    // Final channel balances prove real conservation of Shannons!
+    const proofRes = await fetch(
+      `${baseUrl}/api/events/${event.id}/proof/${charlieRsvp.id}`,
+    );
+    assert.equal(proofRes.status, 200);
+    const proof = (await proofRes.json()) as { verified: boolean };
+    assert.equal(proof.verified, true);
+
     const finalSnap = await runtime.fiber.getClusterSnapshot();
     const halfStake = BigInt(stake) / 2n;
     assert.equal(
@@ -164,7 +197,6 @@ test('full cross-package core integration: @turnup/shared + @turnup/fiber + @tur
       initialCharlieBal - BigInt(stake),
     );
 
-    // Sanity check CKB codec export is reachable & working across packages
     assert.equal(typeof decodeEventCellDataHex, 'function');
   } finally {
     await runtime.close();

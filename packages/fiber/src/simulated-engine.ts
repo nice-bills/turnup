@@ -12,10 +12,12 @@ import {
   type Hex,
   type HoldInvoiceResult,
   type NodeBalanceSnapshot,
+  type StandardInvoiceResult,
 } from '@turnup/shared';
 import {
   DEFAULT_FINAL_EXPIRY_DELTA_MS,
   DEFAULT_HOLD_EXPIRY_SECONDS,
+  DEFAULT_STANDARD_EXPIRY_SECONDS,
   normalizeHex,
   validateFinalExpiryDeltaMs,
 } from './live-engine.js';
@@ -49,6 +51,8 @@ interface SimInvoice {
   description: string;
   expirySeconds: number;
   finalExpiryDeltaMs: number;
+  /** Hold invoices lock a TLC until cancelled/settled; standard invoices auto-settle. */
+  isHold: boolean;
   status: FiberInvoiceStatus;
   createdAt: number;
   expiresAt: number;
@@ -59,6 +63,8 @@ export interface SimulatedFiberEngineOptions {
   currency?: FiberCurrency;
   /** Available balance on each side of every hub<->peer channel. Default 500 CKB. */
   initialBalanceShannons?: bigint;
+  /** When true, cancelling an already-cancelled invoice throws instead of returning idempotently. */
+  strictCancel?: boolean;
 }
 
 const DEFAULT_CHANNEL_SIDE_SHANNONS = 500n * SHANNONS_PER_CKB;
@@ -98,9 +104,12 @@ export class SimulatedFiberEngine implements FiberEngine {
   private readonly nodeOrder: string[] = [];
   private readonly channels = new Map<string, SimChannel>();
   private readonly invoices = new Map<string, SimInvoice>();
+  private readonly payouts = new Map<string, FiberPaymentResult>();
+  private readonly strictCancel: boolean;
 
   constructor(options: SimulatedFiberEngineOptions = {}) {
     this.currency = options.currency ?? 'Fibd';
+    this.strictCancel = options.strictCancel ?? false;
     const sideBalance =
       options.initialBalanceShannons ?? DEFAULT_CHANNEL_SIDE_SHANNONS;
     if (sideBalance <= 0n) {
@@ -211,6 +220,7 @@ export class SimulatedFiberEngine implements FiberEngine {
       description: params.description,
       expirySeconds,
       finalExpiryDeltaMs,
+      isHold: true,
       status: 'Open',
       createdAt,
       expiresAt: createdAt + expirySeconds * 1000,
@@ -221,6 +231,51 @@ export class SimulatedFiberEngine implements FiberEngine {
     return {
       paymentHash,
       paymentPreimage,
+      invoiceAddress: invoice.invoiceAddress,
+      amountShannons: amount.toString(),
+      status: 'Open',
+      expiresAt: invoice.expiresAt,
+    };
+  }
+
+  async createStandardInvoice(params: {
+    amountShannons: string;
+    description: string;
+    expirySeconds?: number;
+  }): Promise<StandardInvoiceResult> {
+    const amount = BigInt(params.amountShannons);
+    if (amount <= 0n) {
+      throw new RangeError(
+        `Standard invoice amount must be positive, got ${params.amountShannons}`,
+      );
+    }
+    const expirySeconds = params.expirySeconds ?? DEFAULT_STANDARD_EXPIRY_SECONDS;
+    if (!Number.isInteger(expirySeconds) || expirySeconds <= 0) {
+      throw new RangeError(
+        `expirySeconds must be a positive integer, got ${expirySeconds}`,
+      );
+    }
+
+    const { paymentPreimage, paymentHash } = generateHoldSecret();
+    const createdAt = Date.now();
+    const invoice: SimInvoice = {
+      paymentHash,
+      paymentPreimage,
+      invoiceAddress: invoiceAddressFor(this.currency, paymentHash),
+      amount,
+      description: params.description,
+      expirySeconds,
+      finalExpiryDeltaMs: DEFAULT_FINAL_EXPIRY_DELTA_MS,
+      isHold: false,
+      status: 'Open',
+      createdAt,
+      expiresAt: createdAt + expirySeconds * 1000,
+      payerNodeId: null,
+    };
+    this.invoices.set(this.invoiceKey(paymentHash), invoice);
+
+    return {
+      paymentHash,
       invoiceAddress: invoice.invoiceAddress,
       amountShannons: amount.toString(),
       status: 'Open',
@@ -277,8 +332,57 @@ export class SimulatedFiberEngine implements FiberEngine {
     return { status: 'Received', paymentStatus: 'Inflight' };
   }
 
+  async payStandardInvoiceFromNode(params: {
+    payerNodeId: string;
+    invoiceAddress: string;
+    paymentHash: Hex;
+  }): Promise<{ status: FiberInvoiceStatus; paymentStatus: FiberPaymentStatus }> {
+    let invoice = this.findInvoiceByAddress(params.invoiceAddress);
+    if (!invoice) {
+      invoice = this.getInvoice(params.paymentHash);
+    }
+
+    if (invoice.paymentHash.toLowerCase() !== normalizeHex(params.paymentHash)) {
+      throw new Error('Invoice address does not match payment hash');
+    }
+
+    const payer = this.nodes.get(params.payerNodeId);
+    if (!payer) {
+      throw new Error(`Unknown simulated payer node: ${params.payerNodeId}`);
+    }
+    if (payer.role === 'hub') {
+      throw new Error('Hub cannot pay its own Invoice');
+    }
+
+    this.refreshExpiry(invoice);
+    if (invoice.status === 'Paid') {
+      return { status: 'Paid', paymentStatus: 'Success' };
+    }
+    if (invoice.status === 'Cancelled' || invoice.status === 'Expired') {
+      return { status: invoice.status, paymentStatus: 'Failed' };
+    }
+
+    const channel = this.channelFor(payer.id);
+    if (channel.peerLocal < invoice.amount) {
+      return { status: 'Open', paymentStatus: 'Failed' };
+    }
+
+    // Standard invoice auto-settles immediately: payer -> hub, no TLC hold.
+    channel.peerLocal -= invoice.amount;
+    channel.hubLocal += invoice.amount;
+    invoice.status = 'Paid';
+    invoice.payerNodeId = payer.id;
+
+    return { status: 'Paid', paymentStatus: 'Success' };
+  }
+
   async getInvoiceStatus(paymentHash: Hex): Promise<FiberInvoiceStatus> {
     return this.getInvoice(paymentHash).status;
+  }
+
+  async getPaymentStatus(paymentHash: Hex): Promise<FiberPaymentResult | null> {
+    const stored = this.payouts.get(this.invoiceKey(paymentHash));
+    return stored ?? null;
   }
 
   async cancelHoldInvoice(
@@ -306,6 +410,9 @@ export class SimulatedFiberEngine implements FiberEngine {
     }
 
     if (invoice.status === 'Cancelled') {
+      if (this.strictCancel) {
+        throw new Error('Invoice already cancelled');
+      }
       return { status: 'Cancelled', latencyMs: Math.max(0, Date.now() - startedAt) };
     }
 
@@ -364,7 +471,7 @@ export class SimulatedFiberEngine implements FiberEngine {
     }
 
     if (!target || target.role === 'hub') {
-      return {
+      const failed: FiberPaymentResult = {
         paymentHash,
         paymentPreimage: null,
         status: 'Failed',
@@ -372,11 +479,13 @@ export class SimulatedFiberEngine implements FiberEngine {
         latencyMs: Math.max(0, Date.now() - startedAt),
         failedError: `No simulated Fiber route to pubkey ${params.targetPubkey}`,
       };
+      this.payouts.set(this.invoiceKey(paymentHash), failed);
+      return failed;
     }
 
     const channel = this.channelFor(target.id);
     if (channel.hubLocal < amount) {
-      return {
+      const failed: FiberPaymentResult = {
         paymentHash,
         paymentPreimage: null,
         status: 'Failed',
@@ -384,19 +493,23 @@ export class SimulatedFiberEngine implements FiberEngine {
         latencyMs: Math.max(0, Date.now() - startedAt),
         failedError: 'Insufficient Hub outbound channel liquidity',
       };
+      this.payouts.set(this.invoiceKey(paymentHash), failed);
+      return failed;
     }
 
     // Direct hub -> target channel keysend: no intermediate hop, zero fee.
     channel.hubLocal -= amount;
     channel.peerLocal += amount;
 
-    return {
+    const success: FiberPaymentResult = {
       paymentHash,
       paymentPreimage,
       status: 'Success',
       feeShannons: '0',
       latencyMs: Math.max(0, Date.now() - startedAt),
     };
+    this.payouts.set(this.invoiceKey(paymentHash), success);
+    return success;
   }
 
   async getClusterSnapshot(): Promise<NodeBalanceSnapshot[]> {
@@ -454,5 +567,111 @@ export class SimulatedFiberEngine implements FiberEngine {
       if (node) participants.push(this.toParticipant(node));
     }
     return participants;
+  }
+
+  exportState(): string {
+    return JSON.stringify({
+      version: 1,
+      currency: this.currency,
+      channels: [...this.channels.values()].map((channel) => ({
+        peerId: channel.peerId,
+        peerLocal: channel.peerLocal.toString(),
+        hubLocal: channel.hubLocal.toString(),
+        peerOfferedTlc: channel.peerOfferedTlc.toString(),
+        hubOfferedTlc: channel.hubOfferedTlc.toString(),
+        peerReceivedTlc: channel.peerReceivedTlc.toString(),
+        hubReceivedTlc: channel.hubReceivedTlc.toString(),
+      })),
+      invoices: [...this.invoices.values()].map((invoice) => ({
+        paymentHash: invoice.paymentHash,
+        paymentPreimage: invoice.paymentPreimage,
+        invoiceAddress: invoice.invoiceAddress,
+        amount: invoice.amount.toString(),
+        description: invoice.description,
+        expirySeconds: invoice.expirySeconds,
+        finalExpiryDeltaMs: invoice.finalExpiryDeltaMs,
+        isHold: invoice.isHold,
+        status: invoice.status,
+        createdAt: invoice.createdAt,
+        expiresAt: invoice.expiresAt,
+        payerNodeId: invoice.payerNodeId,
+      })),
+      payouts: [...this.payouts.entries()].map(([key, payment]) => ({
+        key,
+        payment,
+      })),
+    });
+  }
+
+  importState(serialized: string): void {
+    const parsed = JSON.parse(serialized) as {
+      version?: number;
+      channels?: Array<Record<string, unknown>>;
+      invoices?: Array<Record<string, unknown>>;
+      payouts?: Array<{ key?: string; payment?: FiberPaymentResult }>;
+    };
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error('Invalid SimulatedFiberEngine state');
+    }
+
+    this.channels.clear();
+    for (const raw of parsed.channels ?? []) {
+      if (!raw || typeof raw.peerId !== 'string') continue;
+      const channel: SimChannel = {
+        peerId: raw.peerId,
+        peerLocal: BigInt(String(raw.peerLocal ?? '0')),
+        hubLocal: BigInt(String(raw.hubLocal ?? '0')),
+        peerOfferedTlc: BigInt(String(raw.peerOfferedTlc ?? '0')),
+        hubOfferedTlc: BigInt(String(raw.hubOfferedTlc ?? '0')),
+        peerReceivedTlc: BigInt(String(raw.peerReceivedTlc ?? '0')),
+        hubReceivedTlc: BigInt(String(raw.hubReceivedTlc ?? '0')),
+      };
+      this.channels.set(channel.peerId, channel);
+    }
+
+    this.invoices.clear();
+    for (const raw of parsed.invoices ?? []) {
+      if (!raw || typeof raw.paymentHash !== 'string') continue;
+      const invoice: SimInvoice = {
+        paymentHash: normalizeHex(raw.paymentHash),
+        paymentPreimage: normalizeHex(String(raw.paymentPreimage ?? '')),
+        invoiceAddress: String(raw.invoiceAddress ?? ''),
+        amount: BigInt(String(raw.amount ?? '0')),
+        description: String(raw.description ?? ''),
+        expirySeconds: Number(raw.expirySeconds ?? 0),
+        finalExpiryDeltaMs: Number(raw.finalExpiryDeltaMs ?? 0),
+        isHold: Boolean(raw.isHold),
+        status: String(raw.status ?? 'Open') as FiberInvoiceStatus,
+        createdAt: Number(raw.createdAt ?? 0),
+        expiresAt: Number(raw.expiresAt ?? 0),
+        payerNodeId:
+          typeof raw.payerNodeId === 'string' ? raw.payerNodeId : null,
+      };
+      this.invoices.set(this.invoiceKey(invoice.paymentHash), invoice);
+    }
+
+    this.payouts.clear();
+    for (const raw of parsed.payouts ?? []) {
+      if (!raw || !raw.payment || typeof raw.payment.paymentHash !== 'string') {
+        continue;
+      }
+      const payment: FiberPaymentResult = {
+        paymentHash: normalizeHex(raw.payment.paymentHash),
+        paymentPreimage: raw.payment.paymentPreimage
+          ? normalizeHex(raw.payment.paymentPreimage)
+          : null,
+        status: raw.payment.status,
+        feeShannons: String(raw.payment.feeShannons ?? '0'),
+        latencyMs: Number(raw.payment.latencyMs ?? 0),
+      };
+      if (raw.payment.failedError !== undefined) {
+        payment.failedError = raw.payment.failedError;
+      }
+      const key =
+        typeof raw.key === 'string'
+          ? this.invoiceKey(raw.key)
+          : this.invoiceKey(payment.paymentHash);
+      this.payouts.set(key, payment);
+    }
   }
 }

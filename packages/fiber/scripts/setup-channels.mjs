@@ -378,13 +378,21 @@ async function connectPeerToHub(peer, hub) {
   }
 }
 
-async function listChannels(node) {
-  const result = await nodeRpc(node, 'list_channels', [{ include_closed: false }]);
+async function listChannels(node, includeClosed = false) {
+  const result = await nodeRpc(node, 'list_channels', [
+    { include_closed: includeClosed },
+  ]);
   return result?.channels ?? [];
 }
 
+function describeChannel(channel) {
+  const state = channelStateName(channel) || 'unknown';
+  const failure = channel?.failure_detail ? ` failure=${channel.failure_detail}` : '';
+  return `${channel?.channel_id ?? 'n/a'} (${state}${failure})`;
+}
+
 async function openChannelToHub(peer, hub) {
-  const existing = (await listChannels(peer)).filter((channel) =>
+  const existing = (await listChannels(peer, true)).filter((channel) =>
     samePubkey(channel.pubkey, hub.pubkeyRaw),
   );
   const ready = existing.find(
@@ -396,10 +404,26 @@ async function openChannelToHub(peer, hub) {
     );
     return;
   }
-  if (existing.length > 0) {
+
+  const nonReady = existing.filter(
+    (channel) => channelStateName(channel) !== 'ChannelReady',
+  );
+  const failedOrClosed = nonReady.filter((channel) => {
+    const state = channelStateName(channel);
+    const failureDetail = channel?.failure_detail;
+    return Boolean(failureDetail) || state === 'Closed' || isFailedChannel(channel);
+  });
+
+  if (failedOrClosed.length > 0) {
     console.log(
-      `  ${peer.id}: existing pending channel(s) to hub: ${existing
-        .map((c) => `${c.channel_id} (${channelStateName(c)})`)
+      `  ${peer.id}: existing channel(s) to hub in failed/closed/stuck state: ${failedOrClosed
+        .map(describeChannel)
+        .join(', ')} — opening a fresh channel`,
+    );
+  } else if (nonReady.length > 0) {
+    console.log(
+      `  ${peer.id}: existing pending channel(s) to hub: ${nonReady
+        .map(describeChannel)
         .join(', ')}`,
     );
     return;
@@ -414,6 +438,77 @@ async function openChannelToHub(peer, hub) {
   console.log(
     `  ${peer.id} -> hub: open_channel ${CHANNEL_CKB} CKB (temporary_channel_id=${result?.temporary_channel_id ?? 'n/a'})`,
   );
+}
+
+/**
+ * Wait for a single peer's channel to Hub to reach ChannelReady on both sides.
+ * This is called before opening the next peer's channel so Hub's funding
+ * change UTXO is settled (critical on 8-10s testnet blocks).
+ */
+async function waitForPeerChannelReady(peer, hub) {
+  const timeoutMs = READY_TIMEOUT_SECONDS * 1000;
+  const deadline = Date.now() + timeoutMs;
+  let lastLog = 0;
+
+  for (;;) {
+    const hubChannels = await listChannels(hub, true);
+    const peerChannels = await listChannels(peer, true);
+    const peerSide = peerChannels.find(
+      (channel) =>
+        samePubkey(channel.pubkey, hub.pubkeyRaw) &&
+        channelStateName(channel) === 'ChannelReady',
+    );
+    const hubSide = hubChannels.find(
+      (channel) =>
+        samePubkey(channel.pubkey, peer.pubkeyRaw) &&
+        channelStateName(channel) === 'ChannelReady',
+    );
+
+    if (peerSide && hubSide) {
+      console.log(
+        `  ${peer.id}: channel ${peerSide.channel_id} is ChannelReady on both sides`,
+      );
+      return;
+    }
+
+    const peerCandidates = peerChannels.filter((channel) =>
+      samePubkey(channel.pubkey, hub.pubkeyRaw),
+    );
+    const hubCandidates = hubChannels.filter((channel) =>
+      samePubkey(channel.pubkey, peer.pubkeyRaw),
+    );
+    const failedSide = [...hubCandidates, ...peerCandidates].find(
+      (channel) =>
+        channelStateName(channel) !== 'ChannelReady' &&
+        (Boolean(channel?.failure_detail) ||
+          channelStateName(channel) === 'Closed' ||
+          isFailedChannel(channel)),
+    );
+    if (failedSide) {
+      const failure =
+        failedSide.failure_detail ??
+        `channel in state ${channelStateName(failedSide)}`;
+      throw new Error(`Channel ${peer.id}<->hub failed: ${failure}`);
+    }
+
+    const peerState = peerCandidates.length
+      ? peerCandidates.map((c) => channelStateName(c) || 'unknown').join('|')
+      : 'missing';
+    const hubState = hubCandidates.length
+      ? hubCandidates.map((c) => channelStateName(c) || 'unknown').join('|')
+      : 'missing';
+
+    if (Date.now() - lastLog >= 10_000) {
+      console.log(`  waiting for ${peer.id}<->hub: ${peerState}/${hubState}`);
+      lastLog = Date.now();
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out after ${READY_TIMEOUT_SECONDS}s waiting for ${peer.id}<->hub ChannelReady: ${peerState}/${hubState}`,
+      );
+    }
+    await sleep(2000);
+  }
 }
 
 async function waitForChannelsReady(nodes) {
@@ -513,8 +608,9 @@ async function main() {
   console.log('\nOpening Fiber channels sequentially to avoid Hub UTXO contention ...');
   for (const peer of peers) {
     await openChannelToHub(peer, hub);
-    // Wait briefly between channel opens so Hub's funding change UTXO settles cleanly
-    await sleep(3000);
+    // Wait for THIS peer's channel to reach ChannelReady before opening the
+    // next peer's channel, so Hub's funding change UTXO is settled cleanly.
+    await waitForPeerChannelReady(peer, hub);
   }
 
   await waitForChannelsReady(nodes);

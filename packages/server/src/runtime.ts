@@ -17,6 +17,7 @@ export interface CreateTurnupRuntimeOptions {
   httpOptions?: HttpServerOptions;
   fiber?: FiberEngine;
   ckb?: CkbClient;
+  holdSweepIntervalMs?: number;
 }
 
 export interface TurnupRuntime {
@@ -43,15 +44,34 @@ export function createTurnupRuntime(
         ));
   const ckb = options.ckb ?? createCkbClient(options.ckbOptions);
   const service = new TurnupService({ db, fiber, ckb });
+  service.restoreEngines();
   const server = createTurnupHttpServer(service, options.httpOptions);
 
+  const sweepIntervalMs = options.holdSweepIntervalMs ?? 250;
+  let sweepRunning = false;
+  const sweepTimer = setInterval(() => {
+    if (sweepRunning) return;
+    sweepRunning = true;
+    void service
+      .sweepExpiredHolds()
+      .catch(() => {
+        // Sweeper failures must not crash the runtime loop.
+      })
+      .finally(() => {
+        sweepRunning = false;
+      });
+  }, sweepIntervalMs);
+  sweepTimer.unref?.();
+
   const close = async (): Promise<void> => {
+    clearInterval(sweepTimer);
     await new Promise<void>((resolve) => {
       if (!server.listening) {
         resolve();
         return;
       }
       server.close(() => resolve());
+      server.closeAllConnections?.();
     });
     db.close();
   };

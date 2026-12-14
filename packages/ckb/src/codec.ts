@@ -500,6 +500,12 @@ export function validateEventFinalization(
       'Settled event must commit a non-zero attendance merkle root',
     );
   }
+  if (newEv.checkedInCount + newEv.noShowCount > newEv.capacity) {
+    throw new CkbCodecError(
+      'AttendanceExceedsCapacity',
+      `checkedInCount (${newEv.checkedInCount}) + noShowCount (${newEv.noShowCount}) exceeds capacity (${newEv.capacity})`,
+    );
+  }
 }
 
 export function validateReputationCreation(
@@ -647,4 +653,49 @@ export function buildReputationCellData(params: {
     lastEventIdHash: sha256Hex(params.lastEventId),
   };
   return decodeReputationCellData(encodeReputationCellData(input));
+}
+
+// ============================================================================
+// Type Script Args Builders (kind || id_hash || issuer_lock_hash)
+// ============================================================================
+
+export const TYPE_ARGS_LEN_OPEN = 33;
+export const TYPE_ARGS_LEN_ISSUER = 65;
+
+export function buildRegistryTypeArgs(
+  kind: CellKindByte,
+  idHash: Hex | Uint8Array,
+  issuerLockHash?: Hex | Uint8Array | null,
+): Hex {
+  if (kind !== KIND_EVENT && kind !== KIND_REPUTATION) {
+    throw new CkbCodecError('InvalidKind', `Invalid registry cell kind: ${String(kind)}`);
+  }
+  const idBytes = hexToFixedBytes(idHash, 32, 'idHash');
+  const kindByte = new Uint8Array([kind]);
+  if (!issuerLockHash) {
+    const out = new Uint8Array(TYPE_ARGS_LEN_OPEN);
+    out.set(kindByte, 0);
+    out.set(idBytes, 1);
+    return bytesToHex(out);
+  }
+  const issuerBytes = hexToFixedBytes(issuerLockHash, 32, 'issuerLockHash');
+  const out = new Uint8Array(TYPE_ARGS_LEN_ISSUER);
+  out.set(kindByte, 0);
+  out.set(idBytes, 1);
+  out.set(issuerBytes, 33);
+  return bytesToHex(out);
+}
+
+export function buildEventTypeArgs(
+  eventIdHash: Hex | Uint8Array,
+  issuerLockHash?: Hex | Uint8Array | null,
+): Hex {
+  return buildRegistryTypeArgs(KIND_EVENT, eventIdHash, issuerLockHash);
+}
+
+export function buildReputationTypeArgs(
+  attendeePubkeyHash: Hex | Uint8Array,
+  issuerLockHash?: Hex | Uint8Array | null,
+): Hex {
+  return buildRegistryTypeArgs(KIND_REPUTATION, attendeePubkeyHash, issuerLockHash);
 }

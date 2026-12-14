@@ -1,5 +1,5 @@
 // ============================================================================
-// Turnup Shared Domain Types & Interfaces
+// Turnup Shared Domain Types & Interfaces (Hardened Core v2)
 // ============================================================================
 
 export type Hex = `0x${string}`;
@@ -7,6 +7,16 @@ export type Hex = `0x${string}`;
 export type SplitMode = 'attendee_pool' | 'venue_recovery' | 'sponsor_boosted';
 
 export type EventStatus = 'open' | 'checkin_open' | 'settling' | 'settled' | 'cancelled';
+
+export type SettlementPhase =
+  | 'idle'
+  | 'settling_holds'
+  | 'paying_out'
+  | 'anchoring_reputation'
+  | 'anchoring_proof'
+  | 'settled';
+
+export type AnchorStatus = 'anchored' | 'anchor_pending';
 
 export type RsvpStatus =
   | 'waitlisted'
@@ -35,6 +45,14 @@ export interface DemoParticipant {
   rpcUrl?: string;
 }
 
+export interface PublicParticipant {
+  id: string;
+  name: string;
+  role: 'hub' | 'host' | 'attendee';
+  pubkey: Hex;
+  ckbAddress: string;
+}
+
 export interface TurnupEvent {
   id: string;
   slug: string;
@@ -47,14 +65,22 @@ export interface TurnupEvent {
   capacity: number;
   /** Stake amount in Shannons as decimal string (1 CKB = 100_000_000 Shannons) */
   stakeShannons: string;
-  /** Optional sponsor welcome pool in Shannons as decimal string */
+  /** Requested sponsor welcome pool in Shannons */
   sponsorPoolShannons: string;
+  /** Actually funded sponsor pool paid to Hub invoice (only this can be distributed!) */
+  sponsorFundedShannons: string;
+  sponsorInvoiceAddress: string | null;
+  sponsorPaymentHash: Hex | null;
   splitMode: SplitMode;
   status: EventStatus;
+  settlementPhase: SettlementPhase;
+  anchorStatus: AnchorStatus;
   startsAt: number; // unix ms
   checkinCutoffAt: number; // unix ms
   earlyCancelDeadlineAt: number; // unix ms
   qrSecret: string;
+  hostTokenHash: Hex;
+  kioskTokenHash: Hex;
   createdAt: number;
   settledAt: number | null;
   /** CKB L1 anchoring metadata */
@@ -63,9 +89,18 @@ export interface TurnupEvent {
   attendanceMerkleRoot: Hex | null;
   /** Settlement summary once settled */
   totalForfeitedShannons: string;
+  /** External payouts distributed to attendees/host (EXCLUDES hub-retained protocol fee) */
   totalDistributedShannons: string;
   protocolFeeShannons: string;
 }
+
+export type PublicTurnupEvent = Omit<
+  TurnupEvent,
+  'qrSecret' | 'hostTokenHash' | 'kioskTokenHash'
+> & {
+  phase: 'upcoming' | 'doors_open' | 'cutoff_passed' | 'settling' | 'settled' | 'cancelled';
+  secondsToCutoff: number;
+};
 
 export interface RsvpRecord {
   id: string;
@@ -78,9 +113,13 @@ export interface RsvpRecord {
   reputationTier: ReputationTier;
   stakeMultiplier: number; // 0 (VIP), 1 (standard), 2 (flaker)
   requiredStakeShannons: string;
+  /** SHA-256 hash of per-RSVP secret required to check-in or self-cancel */
+  rsvpSecretHash: Hex;
+  /** Deadline by which pending_hold must be paid before expiring & promoting waitlist */
+  holdDeadlineAt: number | null;
   /** Fiber Hold Invoice fields */
   paymentHash: Hex | null;
-  /** Private preimage held by Turnup hub until no-show settlement (never exposed to public API) */
+  /** Private preimage held by Turnup hub until no-show settlement (never exposed while unsettled) */
   paymentPreimage: Hex | null;
   invoiceAddress: string | null;
   invoiceStatus: FiberInvoiceStatus | null;
@@ -91,12 +130,31 @@ export interface RsvpRecord {
   payoutReceivedShannons: string;
   payoutPaymentHash: Hex | null;
   waitlistPosition: number | null;
+  reputationApplied: boolean;
   createdAt: number;
   updatedAt: number;
 }
 
-export interface PublicRsvpRecord extends Omit<RsvpRecord, 'paymentPreimage'> {
+export interface PublicRsvpRecord
+  extends Omit<RsvpRecord, 'paymentPreimage' | 'rsvpSecretHash'> {
   /** Only revealed once settled as no-show so anyone can verify sha256(preimage) === paymentHash */
+  revealedPreimage: Hex | null;
+}
+
+/** Minimal attendee summary shown on public event pages (hides invoices & receipts of strangers) */
+export interface PublicEventAttendeeSummary {
+  id: string;
+  attendeeId: string;
+  attendeeName: string;
+  attendeePubkey: Hex;
+  status: RsvpStatus;
+  reputationTier: ReputationTier;
+  stakeMultiplier: number;
+  requiredStakeShannons: string;
+  waitlistPosition: number | null;
+  checkedInAt: number | null;
+  payoutReceivedShannons: string;
+  paymentHash: Hex | null;
   revealedPreimage: Hex | null;
 }
 
@@ -117,9 +175,10 @@ export interface PayoutRecord {
 }
 
 export interface ReputationRecord {
+  /** Canonical identity key: normalized lowercase 33-byte compressed Fiber pubkey */
+  attendeePubkey: Hex;
   attendeeId: string;
   attendeeName: string;
-  attendeePubkey: Hex;
   attendedCount: number;
   noShowCount: number;
   earlyCancelCount: number;
@@ -133,22 +192,29 @@ export interface ReputationRecord {
 }
 
 export interface TelemetryEvent {
+  seq?: number;
   id: string;
   timestamp: number;
   eventId: string | null;
   kind:
     | 'event_created'
+    | 'event_cancelled'
     | 'ckb_event_anchored'
+    | 'anchor_failed'
+    | 'sponsor_pool_funded'
     | 'rsvp_hold_created'
     | 'rsvp_hold_locked'
     | 'rsvp_vip_confirmed'
     | 'rsvp_waitlisted'
     | 'rsvp_waitlist_promoted'
     | 'rsvp_cancelled_early'
+    | 'hold_expired'
     | 'checkin_verified'
     | 'hold_cancelled_zero_fee'
     | 'noshow_hold_settled'
     | 'payout_sent'
+    | 'payout_failed'
+    | 'settle_error'
     | 'event_settled'
     | 'ckb_proof_committed'
     | 'ckb_reputation_updated';
@@ -163,6 +229,14 @@ export interface TelemetryEvent {
 export interface HoldInvoiceResult {
   paymentHash: Hex;
   paymentPreimage: Hex;
+  invoiceAddress: string;
+  amountShannons: string;
+  status: FiberInvoiceStatus;
+  expiresAt: number;
+}
+
+export interface StandardInvoiceResult {
+  paymentHash: Hex;
   invoiceAddress: string;
   amountShannons: string;
   status: FiberInvoiceStatus;
@@ -202,6 +276,13 @@ export interface FiberEngine {
     finalExpiryDeltaMs?: number;
   }): Promise<HoldInvoiceResult>;
 
+  /** Create a standard (auto-settling) invoice on the Hub node (e.g. for sponsor pool funding) */
+  createStandardInvoice(params: {
+    amountShannons: string;
+    description: string;
+    expirySeconds?: number;
+  }): Promise<StandardInvoiceResult>;
+
   /** Trigger a demo attendee node to pay a Hold Invoice (stays Inflight/Received until cancel or settle) */
   payHoldInvoiceFromNode(params: {
     payerNodeId: string;
@@ -209,8 +290,18 @@ export interface FiberEngine {
     paymentHash: Hex;
   }): Promise<{ status: FiberInvoiceStatus; paymentStatus: FiberPaymentStatus }>;
 
-  /** Check current invoice status on the Hub node (useful for external wallets paying the invoice) */
+  /** Trigger a demo node (e.g. host/sponsor) to pay a standard invoice (settles immediately to Paid) */
+  payStandardInvoiceFromNode(params: {
+    payerNodeId: string;
+    invoiceAddress: string;
+    paymentHash: Hex;
+  }): Promise<{ status: FiberInvoiceStatus; paymentStatus: FiberPaymentStatus }>;
+
+  /** Check current invoice status on the Hub node */
   getInvoiceStatus(paymentHash: Hex): Promise<FiberInvoiceStatus>;
+
+  /** Check current outbound payment status on the Hub node (for safe idempotent payout retries) */
+  getPaymentStatus(paymentHash: Hex): Promise<FiberPaymentResult | null>;
 
   /** Cancel a held invoice on check-in or early cancel (releases TLC back to payer at $0 fee) */
   cancelHoldInvoice(paymentHash: Hex): Promise<{ status: FiberInvoiceStatus; latencyMs: number }>;
@@ -233,6 +324,10 @@ export interface FiberEngine {
 
   /** List managed demo participants */
   getParticipants(): DemoParticipant[];
+
+  /** Optional state persistence hooks for SimulatedFiberEngine across server restarts */
+  exportState?(): string;
+  importState?(serialized: string): void;
 }
 
 // ============================================================================
@@ -263,6 +358,7 @@ export interface CkbUpdateReputationParams {
   noShowCount: number;
   reliabilityScore: number;
   lastEventId: string;
+  previousTxHash?: Hex | null;
 }
 
 export interface CkbTxReceipt {
@@ -289,6 +385,10 @@ export interface CkbClient {
     contractCodeHash: Hex;
     deployerAddress: string | null;
   }>;
+
+  /** Optional state persistence hooks for OfflineCkbClient across server restarts */
+  exportState?(): string;
+  importState?(serialized: string): void;
 }
 
 // ============================================================================
@@ -297,6 +397,12 @@ export interface CkbClient {
 
 export const SHANNONS_PER_CKB = 100_000_000n;
 export const DEFAULT_QR_WINDOW_MS = 10_000;
+export const DEFAULT_HOLD_PAYMENT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+export const CHECKIN_EARLY_GRACE_MS = 15 * 60 * 1000; // Doors open 15m before start
+export const MIN_HOLD_TLC_DELTA_MS = 16 * 60 * 60 * 1000; // 16 hours (fnn min)
+export const MAX_HOLD_TLC_DELTA_MS = 14 * 24 * 60 * 60 * 1000; // 14 days (fnn max)
+export const SETTLE_TLC_BUFFER_MS = 2 * 60 * 60 * 1000; // 2 hours past cutoff
+export const MAX_EVENT_CAPACITY = 65_535; // u16 limit in CKB Event Cell counts
 export const PROTOCOL_FEE_BPS = 500n; // 5.00% on venue_recovery forfeited no-shows only
 
 export function computeReputationTier(attendedCount: number, noShowCount: number): {

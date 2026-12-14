@@ -1,5 +1,8 @@
 import { readFileSync } from 'node:fs';
 import {
+  MAX_HOLD_TLC_DELTA_MS,
+  MIN_HOLD_TLC_DELTA_MS,
+  SETTLE_TLC_BUFFER_MS,
   generateHoldSecret,
   toHexUint,
   type DemoParticipant,
@@ -11,17 +14,22 @@ import {
   type Hex,
   type HoldInvoiceResult,
   type NodeBalanceSnapshot,
+  type StandardInvoiceResult,
 } from '@turnup/shared';
 import {
   FiberRpcClient,
+  FiberRpcError,
   type NewInvoiceRpcParams,
   type SendPaymentRpcParams,
 } from './rpc.js';
 
-export const MIN_FINAL_EXPIRY_DELTA_MS = 57_600_000; // 16 hours
-export const MAX_FINAL_EXPIRY_DELTA_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
+export const MIN_FINAL_EXPIRY_DELTA_MS = MIN_HOLD_TLC_DELTA_MS; // 16 hours
+export const MAX_FINAL_EXPIRY_DELTA_MS = MAX_HOLD_TLC_DELTA_MS; // 14 days
 export const DEFAULT_FINAL_EXPIRY_DELTA_MS = MIN_FINAL_EXPIRY_DELTA_MS;
-export const DEFAULT_HOLD_EXPIRY_SECONDS = 86_400; // 24 hours
+/** 10 minute payment window by default for Hold Invoices. */
+export const DEFAULT_HOLD_EXPIRY_SECONDS = 600;
+/** Default expiry for standard invoices (e.g. sponsor pool funding): 10 minutes. */
+export const DEFAULT_STANDARD_EXPIRY_SECONDS = 600;
 
 /** fnn send_payment timeout for a payer paying a Hold Invoice: 120 seconds */
 export const HOLD_PAYMENT_TIMEOUT_SECONDS = 0x78;
@@ -94,6 +102,36 @@ export function validateFinalExpiryDeltaMs(value: number): number {
     );
   }
   return value;
+}
+
+/**
+ * Compute the `final_expiry_delta` for a Hold Invoice locked until the event's
+ * check-in cutoff plus the settlement buffer (so the TLC stays valid long
+ * enough to settle no-shows after cutoff).
+ *
+ * - Rejects cutoffs more than 14 days away (fnn's max delta).
+ * - Clamps the lower bound to fnn's 16-hour minimum.
+ */
+export function computeHoldFinalExpiryDeltaMs(
+  checkinCutoffAt: number,
+  nowMs: number = Date.now(),
+): number {
+  if (!Number.isFinite(checkinCutoffAt)) {
+    throw new RangeError(`checkinCutoffAt must be a finite timestamp, got ${checkinCutoffAt}`);
+  }
+  if (!Number.isFinite(nowMs)) {
+    throw new RangeError(`nowMs must be a finite timestamp, got ${nowMs}`);
+  }
+  const rawDelta = Math.trunc(checkinCutoffAt + SETTLE_TLC_BUFFER_MS - nowMs);
+  if (rawDelta > MAX_HOLD_TLC_DELTA_MS) {
+    throw new RangeError(
+      'Event cutoff is more than 14 days away; open Hold Invoice within 14 days of cutoff',
+    );
+  }
+  if (rawDelta < MIN_HOLD_TLC_DELTA_MS) {
+    return MIN_HOLD_TLC_DELTA_MS;
+  }
+  return rawDelta;
 }
 
 function validateExpirySeconds(value: number): number {
@@ -429,6 +467,49 @@ export class LiveFiberEngine implements FiberEngine {
     };
   }
 
+  async createStandardInvoice(params: {
+    amountShannons: string;
+    description: string;
+    expirySeconds?: number;
+  }): Promise<StandardInvoiceResult> {
+    const amount = BigInt(params.amountShannons);
+    if (amount <= 0n) {
+      throw new RangeError(
+        `Standard invoice amount must be positive, got ${params.amountShannons}`,
+      );
+    }
+    const expirySeconds = validateExpirySeconds(
+      params.expirySeconds ?? DEFAULT_STANDARD_EXPIRY_SECONDS,
+    );
+    const createdAt = Date.now();
+
+    // Standard invoice: omit BOTH payment_hash and payment_preimage so fnn
+    // generates the preimage and auto-settles the invoice when paid.
+    const newInvoiceParams: NewInvoiceRpcParams = {
+      currency: this.currency,
+      amount: toHexUint(amount),
+      description: params.description,
+      expiry: toHexUint(expirySeconds),
+    };
+
+    const result = await this.hubClient.newInvoice(newInvoiceParams);
+    if (!result || typeof result.invoice_address !== 'string') {
+      throw new Error('fnn new_invoice returned no invoice_address');
+    }
+    const rawPaymentHash = result.invoice?.data?.payment_hash;
+    if (typeof rawPaymentHash !== 'string' || rawPaymentHash.trim() === '') {
+      throw new Error('fnn new_invoice returned no invoice.data.payment_hash');
+    }
+
+    return {
+      paymentHash: normalizeHex(rawPaymentHash),
+      invoiceAddress: result.invoice_address,
+      amountShannons: amount.toString(),
+      status: 'Open',
+      expiresAt: createdAt + expirySeconds * 1000,
+    };
+  }
+
   async payHoldInvoiceFromNode(params: {
     payerNodeId: string;
     invoiceAddress: string;
@@ -481,21 +562,107 @@ export class LiveFiberEngine implements FiberEngine {
     }
   }
 
+  async payStandardInvoiceFromNode(params: {
+    payerNodeId: string;
+    invoiceAddress: string;
+    paymentHash: Hex;
+  }): Promise<{ status: FiberInvoiceStatus; paymentStatus: FiberPaymentStatus }> {
+    const payerClient = this.clientFor(params.payerNodeId);
+    const sendResult = await payerClient.sendPayment({
+      invoice: params.invoiceAddress,
+      timeout: toHexUint(PAYOUT_PAYMENT_TIMEOUT_SECONDS),
+    });
+
+    const rawPaymentStatus =
+      typeof sendResult.status === 'string'
+        ? normalizePaymentStatus(sendResult.status)
+        : 'Inflight';
+    if (rawPaymentStatus === 'Failed') {
+      let invoiceStatus: FiberInvoiceStatus = 'Open';
+      try {
+        invoiceStatus = normalizeInvoiceStatus(
+          (await this.hubClient.getInvoice(params.paymentHash)).status,
+        );
+      } catch {
+        // Keep best-effort Open status if the invoice lookup also fails.
+      }
+      return { status: invoiceStatus, paymentStatus: 'Failed' };
+    }
+
+    const deadline = Date.now() + this.holdPollTimeoutMs;
+    for (;;) {
+      const invoice = await this.hubClient.getInvoice(params.paymentHash);
+      const status = normalizeInvoiceStatus(invoice.status);
+      if (status === 'Paid') {
+        return { status, paymentStatus: 'Success' };
+      }
+      if (status === 'Cancelled' || status === 'Expired') {
+        return { status, paymentStatus: 'Failed' };
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Timed out waiting for standard invoice ${params.paymentHash} to be Paid (last status: ${status})`,
+        );
+      }
+      await sleep(this.pollIntervalMs);
+    }
+  }
+
   async getInvoiceStatus(paymentHash: Hex): Promise<FiberInvoiceStatus> {
     const invoice = await this.hubClient.getInvoice(paymentHash);
     return normalizeInvoiceStatus(invoice.status);
+  }
+
+  async getPaymentStatus(paymentHash: Hex): Promise<FiberPaymentResult | null> {
+    let payment;
+    try {
+      payment = await this.hubClient.getPayment(paymentHash);
+    } catch (error) {
+      if (error instanceof FiberRpcError) {
+        return null;
+      }
+      throw error;
+    }
+    if (!payment || typeof payment.payment_hash !== 'string') {
+      return null;
+    }
+    const result: FiberPaymentResult = {
+      paymentHash: normalizeHex(payment.payment_hash),
+      paymentPreimage: payment.payment_preimage
+        ? normalizeHex(payment.payment_preimage)
+        : null,
+      status: normalizePaymentStatus(payment.status),
+      feeShannons: parseHexUint(payment.fee ?? '0x0').toString(),
+      latencyMs: 0,
+    };
+    if (payment.failed_error) {
+      result.failedError = payment.failed_error;
+    }
+    return result;
   }
 
   async cancelHoldInvoice(
     paymentHash: Hex,
   ): Promise<{ status: FiberInvoiceStatus; latencyMs: number }> {
     const startedAt = Date.now();
-    const result = await this.hubClient.cancelInvoice(paymentHash);
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    const status = result?.status
-      ? normalizeInvoiceStatus(result.status)
-      : 'Cancelled';
-    return { status, latencyMs };
+    try {
+      const result = await this.hubClient.cancelInvoice(paymentHash);
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      const status = result?.status
+        ? normalizeInvoiceStatus(result.status)
+        : 'Cancelled';
+      return { status, latencyMs };
+    } catch (error) {
+      // fnn returns an error when cancelling an already-cancelled invoice.
+      // Treat it idempotently as a successful Cancelled result.
+      if (
+        error instanceof FiberRpcError &&
+        error.message.toLowerCase().includes('invoicealreadycancelled')
+      ) {
+        return { status: 'Cancelled', latencyMs: Math.max(0, Date.now() - startedAt) };
+      }
+      throw error;
+    }
   }
 
   async settleHoldInvoice(params: {

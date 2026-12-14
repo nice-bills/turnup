@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  MAX_HOLD_TLC_DELTA_MS,
+  MIN_HOLD_TLC_DELTA_MS,
+  SETTLE_TLC_BUFFER_MS,
   SHANNONS_PER_CKB,
   generateHoldSecret,
   sha256Hex,
@@ -15,6 +18,7 @@ import {
   FiberRpcError,
   LiveFiberEngine,
   SimulatedFiberEngine,
+  computeHoldFinalExpiryDeltaMs,
   createFiberEngine,
   DEFAULT_FINAL_EXPIRY_DELTA_MS,
   type FiberClusterConfig,
@@ -346,6 +350,181 @@ test('SimulatedFiberEngine: validates final expiry delta bounds and createFiberE
   );
 });
 
+test('SimulatedFiberEngine: standard invoice auto-settles sponsor funding directly to Hub', async () => {
+  const engine = new SimulatedFiberEngine({ currency: 'Fibt' });
+  const amount = 75n * SHANNONS_PER_CKB;
+  const before = await engine.getClusterSnapshot();
+  const hostBefore = BigInt(
+    before.find((s) => s.nodeId === 'host')?.localBalanceShannons ?? '0',
+  );
+  const hubBefore = BigInt(
+    before.find((s) => s.nodeId === 'hub')?.localBalanceShannons ?? '0',
+  );
+
+  const startedAt = Date.now();
+  const invoice = await engine.createStandardInvoice({
+    amountShannons: amount.toString(),
+    description: 'Sponsor welcome pool',
+  });
+  assert.equal(invoice.status, 'Open');
+  assert.equal(invoice.amountShannons, amount.toString());
+  assert.match(invoice.paymentHash, /^0x[0-9a-f]{64}$/);
+  assert.ok(invoice.expiresAt > startedAt);
+  assert.ok(invoice.expiresAt <= startedAt + 10 * 60 * 1000 + 5000);
+
+  const paid = await engine.payStandardInvoiceFromNode({
+    payerNodeId: 'host',
+    invoiceAddress: invoice.invoiceAddress,
+    paymentHash: invoice.paymentHash,
+  });
+  assert.deepEqual(paid, { status: 'Paid', paymentStatus: 'Success' });
+  assert.equal(await engine.getInvoiceStatus(invoice.paymentHash), 'Paid');
+
+  const after = await engine.getClusterSnapshot();
+  const hostAfter = BigInt(
+    after.find((s) => s.nodeId === 'host')?.localBalanceShannons ?? '0',
+  );
+  const hubAfter = BigInt(
+    after.find((s) => s.nodeId === 'hub')?.localBalanceShannons ?? '0',
+  );
+  assert.equal(hostAfter, hostBefore - amount);
+  assert.equal(hubAfter, hubBefore + amount);
+  assert.equal(after.find((s) => s.nodeId === 'hub')?.pendingHoldShannons, '0');
+
+  // Idempotent re-pay does not move balances again.
+  const repayed = await engine.payStandardInvoiceFromNode({
+    payerNodeId: 'host',
+    invoiceAddress: invoice.invoiceAddress,
+    paymentHash: invoice.paymentHash,
+  });
+  assert.deepEqual(repayed, { status: 'Paid', paymentStatus: 'Success' });
+  const afterRepeat = await engine.getClusterSnapshot();
+  assert.equal(
+    BigInt(afterRepeat.find((s) => s.nodeId === 'hub')?.localBalanceShannons ?? '0'),
+    hubAfter,
+  );
+
+  assert.equal(await engine.getPaymentStatus(invoice.paymentHash), null);
+  assert.equal(
+    await engine.getPaymentStatus(`0x${'99'.repeat(32)}` as Hex),
+    null,
+  );
+});
+
+test('SimulatedFiberEngine: getPaymentStatus stores sent payout results', async () => {
+  const engine = new SimulatedFiberEngine();
+  const bob = engine.getParticipants().find((p) => p.id === 'bob');
+  assert.ok(bob);
+  const payout = await engine.sendPayout({
+    targetPubkey: bob.pubkey,
+    amountShannons: (10n * SHANNONS_PER_CKB).toString(),
+  });
+  assert.equal(payout.status, 'Success');
+
+  const found = await engine.getPaymentStatus(payout.paymentHash);
+  assert.ok(found);
+  assert.equal(found.paymentHash, payout.paymentHash);
+  assert.equal(found.paymentPreimage, payout.paymentPreimage);
+  assert.equal(found.status, 'Success');
+  assert.equal(found.feeShannons, '0');
+  assert.equal(await engine.getPaymentStatus(`0x${'77'.repeat(32)}` as Hex), null);
+});
+
+test('SimulatedFiberEngine: exportState/importState preserves locked holds, balances, payouts and settles after restart', async () => {
+  const engine = new SimulatedFiberEngine({ currency: 'Fibt' });
+  const amount = 120n * SHANNONS_PER_CKB;
+  const hold = await engine.createHoldInvoice({
+    amountShannons: amount.toString(),
+    description: 'Pre-restart locked stake',
+  });
+  const paid = await engine.payHoldInvoiceFromNode({
+    payerNodeId: 'alice',
+    invoiceAddress: hold.invoiceAddress,
+    paymentHash: hold.paymentHash,
+  });
+  assert.deepEqual(paid, { status: 'Received', paymentStatus: 'Inflight' });
+
+  const bob = engine.getParticipants().find((p) => p.id === 'bob');
+  assert.ok(bob);
+  const payout = await engine.sendPayout({
+    targetPubkey: bob.pubkey,
+    amountShannons: (5n * SHANNONS_PER_CKB).toString(),
+  });
+  assert.equal(payout.status, 'Success');
+
+  const snapshotBefore = await engine.getClusterSnapshot();
+  const serialized = engine.exportState();
+  assert.equal(typeof serialized, 'string');
+
+  const restarted = new SimulatedFiberEngine({ currency: 'Fibt' });
+  restarted.importState(serialized);
+
+  assert.equal(await restarted.getInvoiceStatus(hold.paymentHash), 'Received');
+  assert.deepEqual(await restarted.getClusterSnapshot(), snapshotBefore);
+  const restoredPayout = await restarted.getPaymentStatus(payout.paymentHash);
+  assert.equal(restoredPayout?.status, 'Success');
+  assert.equal(restoredPayout?.paymentPreimage, payout.paymentPreimage);
+
+  // Locked Hold Invoice still settles cleanly after "restart".
+  const settled = await restarted.settleHoldInvoice({
+    paymentHash: hold.paymentHash,
+    paymentPreimage: hold.paymentPreimage,
+  });
+  assert.equal(settled.status, 'Paid');
+  assert.equal(await restarted.getInvoiceStatus(hold.paymentHash), 'Paid');
+
+  const aliceAfter = BigInt(
+    (await restarted.getClusterSnapshot()).find((s) => s.nodeId === 'alice')
+      ?.localBalanceShannons ?? '0',
+  );
+  const aliceBefore = BigInt(
+    snapshotBefore.find((s) => s.nodeId === 'alice')?.localBalanceShannons ?? '0',
+  );
+  assert.equal(aliceAfter, aliceBefore);
+
+  // Hold invoice still settles even if its state was exported as Open with isHold preserved.
+  const restartedAgain = new SimulatedFiberEngine();
+  restartedAgain.importState(serialized);
+  assert.equal(await restartedAgain.getInvoiceStatus(hold.paymentHash), 'Received');
+});
+
+test('computeHoldFinalExpiryDeltaMs: clamps to 16h, preserves 3-day delta, rejects >14 days', () => {
+  const now = 1_700_000_000_000;
+
+  // Cutoff soon -> raw delta below 16h -> clamp to 16h minimum.
+  assert.equal(
+    computeHoldFinalExpiryDeltaMs(now + 60 * 60 * 1000, now),
+    MIN_HOLD_TLC_DELTA_MS,
+  );
+
+  // Cutoff 3 days from now -> exact 3-day delta (cutoff + buffer - now).
+  const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
+  assert.equal(
+    computeHoldFinalExpiryDeltaMs(
+      now + threeDaysMs - SETTLE_TLC_BUFFER_MS,
+      now,
+    ),
+    threeDaysMs,
+  );
+
+  // Cutoff more than 14 days away -> reject clearly.
+  assert.throws(
+    () =>
+      computeHoldFinalExpiryDeltaMs(
+        now + MAX_HOLD_TLC_DELTA_MS - SETTLE_TLC_BUFFER_MS + 1,
+        now,
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof RangeError);
+      assert.match(
+        error.message,
+        /Event cutoff is more than 14 days away; open Hold Invoice within 14 days of cutoff/,
+      );
+      return true;
+    },
+  );
+});
+
 // ============================================================================
 // FiberRpcClient + LiveFiberEngine tests against embedded HTTP mock fnn
 // ============================================================================
@@ -364,6 +543,9 @@ async function createMockCluster(): Promise<{
     hubInvoiceStatus: string;
     payoutHash: Hex;
     payoutPreimage: Hex;
+    standardHash: Hex;
+    lastInvoiceKind: 'hold' | 'standard';
+    lastInvoiceAddress: string;
   };
   close: () => Promise<void>;
 }> {
@@ -385,6 +567,9 @@ async function createMockCluster(): Promise<{
     hubInvoiceStatus: 'Open',
     payoutHash: payoutSecret.paymentHash,
     payoutPreimage: payoutSecret.paymentPreimage,
+    standardHash: `0x${'ab'.repeat(32)}` as Hex,
+    lastInvoiceKind: 'hold' as 'hold' | 'standard',
+    lastInvoiceAddress: '',
   };
 
   const hubHandler: MockHandler = (method, params) => {
@@ -421,17 +606,25 @@ async function createMockCluster(): Promise<{
             },
           ],
         };
-      case 'new_invoice':
-        ctx.currentHoldHash = param.payment_hash as Hex;
+      case 'new_invoice': {
+        const isHold = typeof param.payment_hash === 'string';
+        const hash = isHold ? String(param.payment_hash) : ctx.standardHash;
+        ctx.currentHoldHash = hash as Hex;
         ctx.hubInvoiceStatus = 'Open';
+        ctx.lastInvoiceKind = isHold ? 'hold' : 'standard';
+        ctx.lastInvoiceAddress = `fibt1mock${hash.slice(2, 14)}`;
         return {
-          invoice_address: `fibt1mock${String(param.payment_hash).slice(2, 14)}`,
+          invoice_address: ctx.lastInvoiceAddress,
           invoice: {
             currency: param.currency,
             amount: param.amount,
-            data: { payment_hash: param.payment_hash },
+            data: {
+              // Standard invoices let fnn generate the hash; return it without 0x.
+              payment_hash: isHold ? param.payment_hash : hash.slice(2),
+            },
           },
         };
+      }
       case 'get_invoice':
         return {
           invoice_address: `fibt1mock${String(param.payment_hash).slice(2, 14)}`,
@@ -439,6 +632,9 @@ async function createMockCluster(): Promise<{
           status: ctx.hubInvoiceStatus,
         };
       case 'cancel_invoice':
+        if (ctx.hubInvoiceStatus === 'Cancelled') {
+          throw new Error('InvoiceAlreadyCancelled: invoice is already cancelled');
+        }
         ctx.hubInvoiceStatus = 'Cancelled';
         return {
           invoice_address: `fibt1mock${String(param.payment_hash).slice(2, 14)}`,
@@ -458,7 +654,9 @@ async function createMockCluster(): Promise<{
           last_updated_at: '0x0',
         };
       case 'get_payment':
-        assert.equal(param.payment_hash, ctx.payoutHash);
+        if (param.payment_hash !== ctx.payoutHash) {
+          throw new Error(`Payment not found: ${String(param.payment_hash)}`);
+        }
         return {
           payment_hash: ctx.payoutHash,
           payment_preimage: ctx.payoutPreimage,
@@ -494,7 +692,12 @@ async function createMockCluster(): Promise<{
         };
       case 'send_payment':
         assert.ok(typeof param.invoice === 'string');
-        ctx.hubInvoiceStatus = 'Received';
+        // Standard invoices auto-settle immediately; Hold invoices stay Received.
+        ctx.hubInvoiceStatus =
+          ctx.lastInvoiceKind === 'standard' &&
+          param.invoice === ctx.lastInvoiceAddress
+            ? 'Paid'
+            : 'Received';
         return {
           payment_hash: ctx.currentHoldHash,
           payment_preimage: null,
@@ -735,6 +938,11 @@ test('LiveFiberEngine: hold invoice create/pay/cancel/settle and keysend payout 
     assert.deepEqual(cancelRecord.params[0], { payment_hash: hold.paymentHash });
     assert.equal(await engine.getInvoiceStatus(hold.paymentHash), 'Cancelled');
 
+    // Idempotent cancel: mock returns InvoiceAlreadyCancelled RPC error on retry.
+    const cancelledAgain = await engine.cancelHoldInvoice(hold.paymentHash);
+    assert.equal(cancelledAgain.status, 'Cancelled');
+    assert.ok(cancelledAgain.latencyMs >= 0);
+
     // ---- Second hold: pay then settle ----
     const hold2 = await engine.createHoldInvoice({
       amountShannons: amount.toString(),
@@ -761,6 +969,52 @@ test('LiveFiberEngine: hold invoice create/pay/cancel/settle and keysend payout 
       payment_hash: hold2.paymentHash,
       payment_preimage: hold2.paymentPreimage,
     });
+
+    // ---- Standard invoice (sponsor pool funding) ----
+    const standardAmount = 80n * SHANNONS_PER_CKB;
+    const standard = await engine.createStandardInvoice({
+      amountShannons: standardAmount.toString(),
+      description: 'Sponsor welcome pool',
+    });
+    assert.equal(standard.status, 'Open');
+    assert.equal(standard.amountShannons, standardAmount.toString());
+    assert.equal(standard.paymentHash, cluster.ctx.standardHash);
+    assert.match(standard.paymentHash, /^0x[0-9a-f]{64}$/);
+
+    const standardNewInvoiceRecord = findLastRecord(
+      cluster.recorded,
+      'hub',
+      'new_invoice',
+    );
+    const standardNewParams = standardNewInvoiceRecord.params[0] as Record<
+      string,
+      unknown
+    >;
+    assert.equal('payment_hash' in standardNewParams, false);
+    assert.equal('payment_preimage' in standardNewParams, false);
+    assert.equal(standardNewParams.currency, 'Fibt');
+    assert.equal(standardNewParams.amount, toHexUint(standardAmount));
+    assert.equal(
+      standardNewParams.expiry,
+      toHexUint(10 * 60),
+    );
+
+    const standardPaid = await engine.payStandardInvoiceFromNode({
+      payerNodeId: 'alice',
+      invoiceAddress: standard.invoiceAddress,
+      paymentHash: standard.paymentHash,
+    });
+    assert.deepEqual(standardPaid, { status: 'Paid', paymentStatus: 'Success' });
+    const standardSendRecord = findLastRecord(
+      cluster.recorded,
+      'alice',
+      'send_payment',
+    );
+    assert.deepEqual(standardSendRecord.params[0], {
+      invoice: standard.invoiceAddress,
+      timeout: '0x3c',
+    });
+    assert.equal(await engine.getInvoiceStatus(standard.paymentHash), 'Paid');
 
     // ---- Instant keysend payout from hub ----
     const payoutAmount = 25n * SHANNONS_PER_CKB;
@@ -793,6 +1047,18 @@ test('LiveFiberEngine: hold invoice create/pay/cancel/settle and keysend payout 
     assert.deepEqual(getPaymentRecord.params[0], {
       payment_hash: cluster.ctx.payoutHash,
     });
+
+    // ---- getPaymentStatus for idempotent payout retries ----
+    const foundPayment = await engine.getPaymentStatus(cluster.ctx.payoutHash);
+    assert.ok(foundPayment);
+    assert.equal(foundPayment.paymentHash, cluster.ctx.payoutHash);
+    assert.equal(foundPayment.paymentPreimage, cluster.ctx.payoutPreimage);
+    assert.equal(foundPayment.status, 'Success');
+    assert.equal(foundPayment.feeShannons, '1000');
+    assert.equal(
+      await engine.getPaymentStatus(`0x${'99'.repeat(32)}` as Hex),
+      null,
+    );
 
     // ---- Cluster snapshot aggregates channel balances ----
     const snapshot = await engine.getClusterSnapshot();

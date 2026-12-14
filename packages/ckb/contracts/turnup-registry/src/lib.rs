@@ -69,6 +69,9 @@ pub enum ValidationError {
     InputOutputCountMismatch = 18,
     InvalidCreationCount = 19,
     InvalidTransitionCount = 20,
+    AttendanceExceedsCapacity = 21,
+    InvalidScriptArgs = 22,
+    UnauthorizedIssuer = 23,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +259,9 @@ fn validate_event_finalization(
     if all_zero(new.attendance_merkle_root) {
         return Err(ValidationError::ZeroMerkleRootOnSettle);
     }
+    if (new.checked_in_count as u32) + (new.no_show_count as u32) > new.capacity {
+        return Err(ValidationError::AttendanceExceedsCapacity);
+    }
     Ok(())
 }
 
@@ -348,6 +354,109 @@ pub fn validate_group(inputs: &[&[u8]], outputs: &[&[u8]]) -> Result<(), Validat
         }
     }
     Ok(())
+}
+
+/// Validate the type script's own args against the cells in its group and the
+/// transaction inputs' lock hashes.
+///
+/// `script_args` layouts:
+///   - empty: legacy / unauthenticated mode (only requires a non-empty output group)
+///   - 33 bytes: `[kind u8, id_hash [u8; 32]]` (permissionless mode)
+///   - 65 bytes: `[kind u8, id_hash [u8; 32], issuer_lock_hash [u8; 32]]`
+///     (issuer-authorized mode; at least one transaction input must be locked by
+///     `issuer_lock_hash`)
+///
+/// When `script_args` is 65 bytes and an input locked by the issuer is present,
+/// a clean burn/reclaim (`1 GroupInput -> 0 GroupOutput`) is permitted.
+pub fn validate_script_args(
+    script_args: &[u8],
+    outputs: &[&[u8]],
+    inputs: &[&[u8]],
+    input_lock_hashes: &[[u8; 32]],
+) -> Result<(), ValidationError> {
+    if script_args.is_empty() {
+        if outputs.is_empty() {
+            return Err(ValidationError::MissingOutputs);
+        }
+        return Ok(());
+    }
+    if script_args.len() != 33 && script_args.len() != 65 {
+        return Err(ValidationError::InvalidScriptArgs);
+    }
+
+    let kind = script_args[0];
+    if kind != KIND_EVENT && kind != KIND_REPUTATION {
+        return Err(ValidationError::InvalidScriptArgs);
+    }
+    let id_hash: &[u8; 32] = script_args[1..33].try_into().unwrap();
+
+    for cell in inputs.iter().chain(outputs.iter()) {
+        let data_kind = validate_cell_data(cell)?;
+        match kind {
+            KIND_EVENT => {
+                if data_kind != CellKind::Event {
+                    return Err(ValidationError::InvalidScriptArgs);
+                }
+                let ev = parse_event(cell)?;
+                if ev.event_id_hash != id_hash {
+                    return Err(ValidationError::InvalidScriptArgs);
+                }
+            }
+            KIND_REPUTATION => {
+                if data_kind != CellKind::Reputation {
+                    return Err(ValidationError::InvalidScriptArgs);
+                }
+                let rep = parse_reputation(cell)?;
+                if rep.attendee_pubkey_hash != id_hash {
+                    return Err(ValidationError::InvalidScriptArgs);
+                }
+            }
+            _ => return Err(ValidationError::InvalidScriptArgs),
+        }
+    }
+
+    if outputs.is_empty() {
+        // Clean burn/reclaim is only allowed for 1 GroupInput -> 0 GroupOutput
+        // with 65-byte args whose issuer lock hash signed a transaction input.
+        if inputs.len() == 1 && script_args.len() == 65 {
+            let issuer_lock_hash: &[u8; 32] = script_args[33..65].try_into().unwrap();
+            if input_lock_hashes
+                .iter()
+                .any(|lock| lock.as_slice() == issuer_lock_hash.as_slice())
+            {
+                return Ok(());
+            }
+        }
+        return Err(ValidationError::MissingOutputs);
+    }
+
+    if script_args.len() == 65 {
+        let issuer_lock_hash: &[u8; 32] = script_args[33..65].try_into().unwrap();
+        let issuer_authorized = input_lock_hashes
+            .iter()
+            .any(|lock| lock.as_slice() == issuer_lock_hash.as_slice());
+        if !issuer_authorized {
+            return Err(ValidationError::UnauthorizedIssuer);
+        }
+    }
+
+    Ok(())
+}
+
+/// Full transaction-level validation combining script args checks and the
+/// registry state-transition rules (including issuer-authorized burn/reclaim).
+pub fn validate_transaction(
+    script_args: &[u8],
+    inputs: &[&[u8]],
+    outputs: &[&[u8]],
+    input_lock_hashes: &[[u8; 32]],
+) -> Result<(), ValidationError> {
+    validate_script_args(script_args, outputs, inputs, input_lock_hashes)?;
+    if outputs.is_empty() {
+        // Only reachable for an authorized 65-byte-args burn/reclaim.
+        return Ok(());
+    }
+    validate_group(inputs, outputs)
 }
 
 #[cfg(test)]
@@ -522,5 +631,177 @@ mod tests {
         // Critical CKB-VM invariant: NO ValidationError may ever map to exit code 0!
         assert_ne!(ValidationError::InvalidLength as i8, 0);
         assert_ne!(ValidationError::InvalidMagic as i8, 0);
+        assert_ne!(ValidationError::AttendanceExceedsCapacity as i8, 0);
+        assert_ne!(ValidationError::InvalidScriptArgs as i8, 0);
+        assert_ne!(ValidationError::UnauthorizedIssuer as i8, 0);
+    }
+
+    const ISSUER: [u8; 32] = [0x55; 32];
+    const OTHER_LOCK: [u8; 32] = [0x66; 32];
+
+    fn event_args(id_hash: &[u8; 32], issuer: Option<&[u8; 32]>) -> [u8; 65] {
+        let mut args = [0u8; 65];
+        args[0] = KIND_EVENT;
+        args[1..33].copy_from_slice(id_hash);
+        if let Some(lock) = issuer {
+            args[33..65].copy_from_slice(lock);
+        }
+        args
+    }
+
+    fn rep_args(id_hash: &[u8; 32], issuer: &[u8; 32]) -> [u8; 65] {
+        let mut args = [0u8; 65];
+        args[0] = KIND_REPUTATION;
+        args[1..33].copy_from_slice(id_hash);
+        args[33..65].copy_from_slice(issuer);
+        args
+    }
+
+    fn set_counts(ev: &mut [u8; EVENT_CELL_SIZE], checked_in: u16, no_show: u16) {
+        ev[124..126].copy_from_slice(&checked_in.to_le_bytes());
+        ev[126..128].copy_from_slice(&no_show.to_le_bytes());
+    }
+
+    #[test]
+    fn event_finalization_rejects_attendance_exceeding_capacity() {
+        let old = build_event(STATUS_OPEN, 0, 50);
+        let mut new = build_event(STATUS_SETTLED, 0x42, 50);
+        set_counts(&mut new, 40, 11);
+        assert_eq!(
+            validate_group(&[&old], &[&new]),
+            Err(ValidationError::AttendanceExceedsCapacity)
+        );
+
+        // Exactly equal to capacity is accepted.
+        let mut ok = build_event(STATUS_SETTLED, 0x42, 50);
+        set_counts(&mut ok, 40, 10);
+        assert_eq!(validate_group(&[&old], &[&ok]), Ok(()));
+    }
+
+    #[test]
+    fn script_args_rejects_kind_and_hash_mismatch() {
+        let ev = build_event(STATUS_OPEN, 0, 50);
+        let ev_hash: [u8; 32] = ev[28..60].try_into().unwrap();
+        let args = event_args(&ev_hash, Some(&ISSUER));
+        assert_eq!(
+            validate_transaction(&args, &[], &[&ev], &[ISSUER]),
+            Ok(())
+        );
+
+        // Wrong kind byte.
+        let mut wrong_kind = args;
+        wrong_kind[0] = KIND_REPUTATION;
+        assert_eq!(
+            validate_transaction(&wrong_kind, &[], &[&ev], &[ISSUER]),
+            Err(ValidationError::InvalidScriptArgs)
+        );
+
+        // Mismatched id hash.
+        let mut wrong_hash = args;
+        wrong_hash[1] = wrong_hash[1].wrapping_add(1);
+        assert_eq!(
+            validate_transaction(&wrong_hash, &[], &[&ev], &[ISSUER]),
+            Err(ValidationError::InvalidScriptArgs)
+        );
+
+        // Invalid args length.
+        assert_eq!(
+            validate_script_args(&args[..10], &[&ev], &[], &[ISSUER]),
+            Err(ValidationError::InvalidScriptArgs)
+        );
+        // Invalid kind byte directly.
+        let mut bad_kind = args;
+        bad_kind[0] = 9;
+        assert_eq!(
+            validate_script_args(&bad_kind, &[&ev], &[], &[ISSUER]),
+            Err(ValidationError::InvalidScriptArgs)
+        );
+    }
+
+    #[test]
+    fn script_args_rejects_unauthorized_issuer() {
+        let ev = build_event(STATUS_OPEN, 0, 50);
+        let ev_hash: [u8; 32] = ev[28..60].try_into().unwrap();
+        let args = event_args(&ev_hash, Some(&ISSUER));
+        // No matching input lock hash.
+        assert_eq!(
+            validate_transaction(&args, &[], &[&ev], &[OTHER_LOCK]),
+            Err(ValidationError::UnauthorizedIssuer)
+        );
+        assert_eq!(
+            validate_transaction(&args, &[], &[&ev], &[]),
+            Err(ValidationError::UnauthorizedIssuer)
+        );
+    }
+
+    #[test]
+    fn authorized_issuer_creation_update_and_burn_accepted() {
+        let old = build_event(STATUS_OPEN, 0, 50);
+        let ev_hash: [u8; 32] = old[28..60].try_into().unwrap();
+        let args = event_args(&ev_hash, Some(&ISSUER));
+
+        // Creation (issuer lock present as transaction input).
+        assert_eq!(
+            validate_transaction(&args, &[], &[&old], &[OTHER_LOCK, ISSUER]),
+            Ok(())
+        );
+
+        // Update/finalization.
+        let mut new = build_event(STATUS_SETTLED, 0x42, 50);
+        set_counts(&mut new, 3, 2);
+        assert_eq!(
+            validate_transaction(&args, &[&old], &[&new], &[ISSUER]),
+            Ok(())
+        );
+
+        // Authorized burn/reclaim: 1 group input -> 0 group outputs.
+        assert_eq!(
+            validate_transaction(&args, &[&old], &[], &[ISSUER]),
+            Ok(())
+        );
+
+        // Burn without issuer authorization fails (MissingOutputs, as before).
+        assert_eq!(
+            validate_transaction(&args, &[&old], &[], &[OTHER_LOCK]),
+            Err(ValidationError::MissingOutputs)
+        );
+
+        // 33-byte permissionless args allow creation without issuer lock,
+        // but still reject burn (MissingOutputs).
+        let perm_args = &event_args(&ev_hash, None)[..33];
+        assert_eq!(
+            validate_transaction(perm_args, &[], &[&old], &[]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_transaction(perm_args, &[&old], &[], &[]),
+            Err(ValidationError::MissingOutputs)
+        );
+        // Empty legacy args reject burn too.
+        assert_eq!(
+            validate_transaction(&[], &[&old], &[], &[ISSUER]),
+            Err(ValidationError::MissingOutputs)
+        );
+
+        // Reputation create/update with matching args.
+        let first = build_rep(9000, 1, 0);
+        let rep_hash: [u8; 32] = first[8..40].try_into().unwrap();
+        let rargs = rep_args(&rep_hash, &ISSUER);
+        assert_eq!(
+            validate_transaction(&rargs, &[], &[&first], &[ISSUER]),
+            Ok(())
+        );
+        let updated = build_rep(8000, 1, 1);
+        assert_eq!(
+            validate_transaction(&rargs, &[&first], &[&updated], &[ISSUER]),
+            Ok(())
+        );
+        // Reputation args pointing at wrong attendee rejected.
+        let mut bad_rep = rep_args(&rep_hash, &ISSUER);
+        bad_rep[1] ^= 0xff;
+        assert_eq!(
+            validate_transaction(&bad_rep, &[], &[&first], &[ISSUER]),
+            Err(ValidationError::InvalidScriptArgs)
+        );
     }
 }

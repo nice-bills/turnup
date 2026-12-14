@@ -1,19 +1,21 @@
+import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { TelemetryEvent } from '@turnup/shared';
 import type {
-  CancelRsvpOptions,
   CheckInAttendeeInput,
   CreateEventInput,
   RsvpForEventInput,
   TurnupService,
 } from './engine.js';
-import { TurnupError, toPublicEvent } from './engine.js';
+import { TurnupError } from './engine.js';
 
 export interface HttpServerOptions {
   maxBodyBytes?: number;
   sseKeepAliveMs?: number;
   sseBacklogLimit?: number;
+  demoMode?: boolean;
+  adminToken?: string;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -21,7 +23,10 @@ type JsonObject = Record<string, unknown>;
 function setCorsHeaders(res: ServerResponse): void {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, Accept, Last-Event-ID, X-Host-Token, X-Kiosk-Token, X-Admin-Token, X-Rsvp-Secret',
+  );
   res.setHeader('Access-Control-Max-Age', '86400');
 }
 
@@ -34,13 +39,16 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
   res.end(payload);
 }
 
+function errorBody(code: string, message: string) {
+  return { error: { code, message }, code, message };
+}
+
 function sendError(res: ServerResponse, err: unknown): void {
   if (err instanceof TurnupError) {
-    sendJson(res, err.statusCode, { error: err.message, code: err.code });
+    sendJson(res, err.statusCode, errorBody(err.code, err.message));
     return;
   }
-  const message = err instanceof Error ? err.message : 'Internal server error';
-  sendJson(res, 500, { error: message, code: 'INTERNAL_ERROR' });
+  sendJson(res, 500, errorBody('INTERNAL_ERROR', 'Internal server error'));
 }
 
 async function readJsonBody(
@@ -122,6 +130,47 @@ function decodeSegment(segment: string): string {
   }
 }
 
+function headerValue(req: IncomingMessage, name: string): string | null {
+  const value = req.headers[name];
+  if (Array.isArray(value)) return value[0] ?? null;
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+interface RequestAuth {
+  hostToken: string | null;
+  kioskToken: string | null;
+  adminToken: string | null;
+  bearerToken: string | null;
+  queryToken: string | null;
+}
+
+function extractAuth(req: IncomingMessage, url: URL): RequestAuth {
+  const authorization = headerValue(req, 'authorization');
+  let bearerToken: string | null = null;
+  if (authorization) {
+    const match = /^Bearer\s+(.+)$/i.exec(authorization.trim());
+    if (match?.[1]) bearerToken = match[1].trim();
+  }
+  const queryToken = url.searchParams.get('token');
+  const fallback = bearerToken ?? queryToken;
+  return {
+    bearerToken,
+    queryToken,
+    hostToken: headerValue(req, 'x-host-token') ?? fallback,
+    kioskToken: headerValue(req, 'x-kiosk-token') ?? fallback,
+    adminToken: headerValue(req, 'x-admin-token') ?? fallback,
+  };
+}
+
+function constantTimeEquals(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
 export function createTurnupHttpServer(
   service: TurnupService,
   options: HttpServerOptions = {},
@@ -129,6 +178,29 @@ export function createTurnupHttpServer(
   const maxBodyBytes = options.maxBodyBytes ?? 1024 * 1024;
   const sseKeepAliveMs = options.sseKeepAliveMs ?? 15_000;
   const sseBacklogLimit = options.sseBacklogLimit ?? 50;
+  const demoMode = options.demoMode ?? process.env.TURNUP_DEMO_MODE === '1';
+  const adminToken = options.adminToken ?? process.env.TURNUP_ADMIN_TOKEN ?? '';
+
+  const requireHostEvent = (eventId: string, auth: RequestAuth) => {
+    const event = service.getEvent(eventId);
+    if (!event) throw new TurnupError(404, 'EVENT_NOT_FOUND', `Event not found: ${eventId}`);
+    if (!service.verifyHostToken(event, auth.hostToken)) {
+      throw new TurnupError(401, 'UNAUTHORIZED', 'Valid host token required');
+    }
+    return event;
+  };
+
+  const requireKioskOrHostEvent = (eventId: string, auth: RequestAuth) => {
+    const event = service.getEvent(eventId);
+    if (!event) throw new TurnupError(404, 'EVENT_NOT_FOUND', `Event not found: ${eventId}`);
+    if (
+      !service.verifyHostToken(event, auth.hostToken) &&
+      !service.verifyKioskToken(event, auth.kioskToken)
+    ) {
+      throw new TurnupError(401, 'UNAUTHORIZED', 'Valid kiosk or host token required');
+    }
+    return event;
+  };
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = (req.method ?? 'GET').toUpperCase();
@@ -145,6 +217,7 @@ export function createTurnupHttpServer(
       .split('/')
       .filter((part) => part.length > 0)
       .map(decodeSegment);
+    const auth = extractAuth(req, url);
 
     // GET /api/health
     if (method === 'GET' && segments.length === 2 && segments[0] === 'api' && segments[1] === 'health') {
@@ -153,7 +226,9 @@ export function createTurnupHttpServer(
         service: 'turnup-server',
         fiberMode: service.fiber.mode,
         ckbMode: service.ckb.mode,
-        timestamp: Date.now(),
+        demoMode,
+        clockOffsetMs: service.getClockOffset(),
+        timestamp: service.currentNow(),
       });
       return;
     }
@@ -161,6 +236,30 @@ export function createTurnupHttpServer(
     // GET /api/inspector
     if (method === 'GET' && segments.length === 2 && segments[0] === 'api' && segments[1] === 'inspector') {
       sendJson(res, 200, await service.getInspectorState());
+      return;
+    }
+
+    // POST /api/admin/clock
+    if (
+      method === 'POST' &&
+      segments.length === 3 &&
+      segments[0] === 'api' &&
+      segments[1] === 'admin' &&
+      segments[2] === 'clock'
+    ) {
+      if (!demoMode) {
+        throw new TurnupError(403, 'DEMO_MODE_DISABLED', 'Demo clock requires TURNUP_DEMO_MODE=1');
+      }
+      if (!adminToken || !constantTimeEquals(auth.adminToken, adminToken)) {
+        throw new TurnupError(401, 'UNAUTHORIZED', 'Valid admin token required');
+      }
+      const body = await readJsonBody(req, maxBodyBytes);
+      const offsetMs = body.offsetMs;
+      if (typeof offsetMs !== 'number' || !Number.isFinite(offsetMs)) {
+        throw new TurnupError(400, 'VALIDATION_ERROR', 'offsetMs must be a finite number');
+      }
+      const now = service.setClockOffset(offsetMs);
+      sendJson(res, 200, { ok: true, offsetMs: service.getClockOffset(), now });
       return;
     }
 
@@ -180,16 +279,27 @@ export function createTurnupHttpServer(
       res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders?.();
 
+      const eventIdFilter = url.searchParams.get('eventId') ?? undefined;
+      const lastEventHeader = headerValue(req, 'last-event-id') ?? url.searchParams.get('lastEventId');
+      const parsedLastSeq = lastEventHeader ? Number.parseInt(lastEventHeader, 10) : NaN;
+      const lastSeq = Number.isFinite(parsedLastSeq) && parsedLastSeq > 0 ? parsedLastSeq : 0;
+
       const writeEvent = (event: TelemetryEvent): void => {
         if (res.writableEnded || res.destroyed) return;
+        if (eventIdFilter && event.eventId !== eventIdFilter) return;
+        if (lastSeq > 0 && event.seq !== undefined && event.seq <= lastSeq) return;
         try {
-          res.write(`id: ${event.id}\nevent: telemetry\ndata: ${JSON.stringify(event)}\n\n`);
+          const sseId = event.seq ?? event.id;
+          res.write(`id: ${sseId}\nevent: telemetry\ndata: ${JSON.stringify(event)}\n\n`);
         } catch {
           cleanup();
         }
       };
 
-      const backlog = service.getRecentTelemetry(sseBacklogLimit);
+      const backlog =
+        lastSeq > 0
+          ? service.getTelemetrySince(lastSeq, eventIdFilter, sseBacklogLimit)
+          : service.getRecentTelemetry(sseBacklogLimit, eventIdFilter);
       for (const event of backlog) writeEvent(event);
 
       const unsubscribe = service.subscribeTelemetry(writeEvent);
@@ -245,13 +355,33 @@ export function createTurnupHttpServer(
           checkinCutoffAt: asNumberOrUndefined(body.checkinCutoffAt),
           earlyCancelDeadlineAt: asNumberOrUndefined(body.earlyCancelDeadlineAt),
         };
-        const event = await service.createEvent(input);
-        sendJson(res, 201, { event: toPublicEvent(event) });
+        const result = await service.createEvent(input);
+        sendJson(res, 201, result);
         return;
       }
     }
 
-    // /api/events/:id
+    // GET /api/events/by-slug/:slug
+    if (
+      method === 'GET' &&
+      segments.length === 4 &&
+      segments[0] === 'api' &&
+      segments[1] === 'events' &&
+      segments[2] === 'by-slug'
+    ) {
+      const slug = segments[3]!;
+      const base = service.getEventBySlug(slug);
+      const isHost = service.verifyHostToken(base.event.id, auth.hostToken);
+      const rsvpSecret =
+        url.searchParams.get('rsvpSecret') ?? headerValue(req, 'x-rsvp-secret') ?? undefined;
+      const details = isHost
+        ? service.getEventBySlug(slug, { isHost: true, rsvpSecret })
+        : service.getEventBySlug(slug, { rsvpSecret });
+      sendJson(res, 200, details);
+      return;
+    }
+
+    // GET /api/events/:id
     if (
       segments.length === 3 &&
       segments[0] === 'api' &&
@@ -259,7 +389,10 @@ export function createTurnupHttpServer(
       method === 'GET'
     ) {
       const eventId = segments[2]!;
-      sendJson(res, 200, service.getEventDetails(eventId));
+      const isHost = service.verifyHostToken(eventId, auth.hostToken);
+      const rsvpSecret =
+        url.searchParams.get('rsvpSecret') ?? headerValue(req, 'x-rsvp-secret') ?? undefined;
+      sendJson(res, 200, service.getEventDetails(eventId, { isHost, rsvpSecret }));
       return;
     }
 
@@ -272,7 +405,69 @@ export function createTurnupHttpServer(
       method === 'GET'
     ) {
       const eventId = segments[2]!;
+      requireKioskOrHostEvent(eventId, auth);
       sendJson(res, 200, { qr: service.getLiveDoorQr(eventId) });
+      return;
+    }
+
+    // GET /api/events/:id/qr/stream (SSE pushing fresh QR every window)
+    if (
+      segments.length === 5 &&
+      segments[0] === 'api' &&
+      segments[1] === 'events' &&
+      segments[3] === 'qr' &&
+      segments[4] === 'stream' &&
+      method === 'GET'
+    ) {
+      const eventId = segments[2]!;
+      requireKioskOrHostEvent(eventId, auth);
+      setCorsHeaders(res);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      const pushQr = (): void => {
+        if (res.writableEnded || res.destroyed) return;
+        try {
+          const qr = service.getLiveDoorQr(eventId);
+          res.write(`id: ${qr.windowIndex}\nevent: qr\ndata: ${JSON.stringify({ qr })}\n\n`);
+        } catch {
+          cleanup();
+        }
+      };
+      pushQr();
+      const timer = setInterval(pushQr, 10_000);
+      timer.unref?.();
+      let cleaned = false;
+      function cleanup(): void {
+        if (cleaned) return;
+        cleaned = true;
+        clearInterval(timer);
+      }
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      return;
+    }
+
+    // POST /api/events/:id/sponsor/fund
+    if (
+      segments.length === 5 &&
+      segments[0] === 'api' &&
+      segments[1] === 'events' &&
+      segments[3] === 'sponsor' &&
+      segments[4] === 'fund' &&
+      method === 'POST'
+    ) {
+      const eventId = segments[2]!;
+      requireHostEvent(eventId, auth);
+      const body = await readJsonBody(req, maxBodyBytes);
+      const result = await service.fundSponsorPool(eventId, {
+        payerNodeId: asStringOrUndefined(body.payerNodeId),
+      });
+      sendJson(res, 200, result);
       return;
     }
 
@@ -294,46 +489,26 @@ export function createTurnupHttpServer(
         attendeeCkbAddress: getString(body, 'attendeeCkbAddress'),
         autoPayFromNodeId: asStringOrUndefined(body.autoPayFromNodeId),
       };
-      const rsvp = await service.rsvpForEvent(input);
-      sendJson(res, 201, { rsvp });
+      const result = await service.rsvpForEvent(input);
+      sendJson(res, 201, result);
       return;
     }
 
-    // POST /api/events/:id/checkin
+    // GET /api/rsvps/:id
     if (
-      segments.length === 4 &&
+      segments.length === 3 &&
       segments[0] === 'api' &&
-      segments[1] === 'events' &&
-      segments[3] === 'checkin' &&
-      method === 'POST'
+      segments[1] === 'rsvps' &&
+      method === 'GET'
     ) {
-      const eventId = segments[2]!;
-      const body = await readJsonBody(req, maxBodyBytes);
-      const input: CheckInAttendeeInput = {
-        eventId,
-        attendeeId: getString(body, 'attendeeId'),
-        qrToken: getString(body, 'qrToken'),
-        nowMs: asNumberOrUndefined(body.nowMs),
-      };
-      const result = await service.checkInAttendee(input);
-      sendJson(res, 200, result);
-      return;
-    }
-
-    // POST /api/events/:id/settle
-    if (
-      segments.length === 4 &&
-      segments[0] === 'api' &&
-      segments[1] === 'events' &&
-      segments[3] === 'settle' &&
-      method === 'POST'
-    ) {
-      const eventId = segments[2]!;
-      const body = await readJsonBody(req, maxBodyBytes);
-      const details = await service.closeAndSettleEvent(eventId, {
-        nowMs: asNumberOrUndefined(body.nowMs),
+      const rsvpId = segments[2]!;
+      const rsvpSecret =
+        url.searchParams.get('rsvpSecret') ?? headerValue(req, 'x-rsvp-secret');
+      const rsvp = service.getRsvpForViewer(rsvpId, {
+        hostToken: auth.hostToken,
+        rsvpSecret,
       });
-      sendJson(res, 200, details);
+      sendJson(res, 200, { rsvp });
       return;
     }
 
@@ -361,13 +536,157 @@ export function createTurnupHttpServer(
       method === 'POST'
     ) {
       const rsvpId = segments[2]!;
+      const ownerEventId = service.getRsvpOwnerEventId(rsvpId);
+      const hostVerified = service.verifyHostToken(ownerEventId, auth.hostToken);
       const body = await readJsonBody(req, maxBodyBytes);
-      const cancelOptions: CancelRsvpOptions = {
-        force: body.force === true,
-        nowMs: asNumberOrUndefined(body.nowMs),
-      };
-      const result = await service.cancelRsvpEarly(rsvpId, cancelOptions);
+      const rsvpSecret =
+        asStringOrUndefined(body.rsvpSecret) ??
+        url.searchParams.get('rsvpSecret') ??
+        headerValue(req, 'x-rsvp-secret') ??
+        undefined;
+      const result = await service.cancelRsvpEarly(rsvpId, {
+        rsvpSecret,
+        force: hostVerified,
+      });
       sendJson(res, 200, result);
+      return;
+    }
+
+    // POST /api/events/:id/checkin
+    if (
+      segments.length === 4 &&
+      segments[0] === 'api' &&
+      segments[1] === 'events' &&
+      segments[3] === 'checkin' &&
+      method === 'POST'
+    ) {
+      const eventId = segments[2]!;
+      const overrideAuth =
+        service.verifyHostToken(eventId, auth.hostToken) ||
+        service.verifyKioskToken(eventId, auth.kioskToken);
+      const body = await readJsonBody(req, maxBodyBytes);
+      const input: CheckInAttendeeInput = {
+        eventId,
+        attendeeId: asStringOrUndefined(body.attendeeId),
+        rsvpId: asStringOrUndefined(body.rsvpId),
+        qrToken: getString(body, 'qrToken'),
+        rsvpSecret: asStringOrUndefined(body.rsvpSecret),
+        hostOverride: overrideAuth,
+      };
+      const result = await service.checkInAttendee(input);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // GET /api/events/:id/settlement/preview
+    if (
+      segments.length === 5 &&
+      segments[0] === 'api' &&
+      segments[1] === 'events' &&
+      segments[3] === 'settlement' &&
+      segments[4] === 'preview' &&
+      method === 'GET'
+    ) {
+      const eventId = segments[2]!;
+      requireHostEvent(eventId, auth);
+      sendJson(res, 200, service.previewSettlement(eventId));
+      return;
+    }
+
+    // POST /api/events/:id/settle
+    if (
+      segments.length === 4 &&
+      segments[0] === 'api' &&
+      segments[1] === 'events' &&
+      segments[3] === 'settle' &&
+      method === 'POST'
+    ) {
+      const eventId = segments[2]!;
+      requireHostEvent(eventId, auth);
+      await readJsonBody(req, maxBodyBytes);
+      const details = await service.closeAndSettleEvent(eventId);
+      sendJson(res, 200, details);
+      return;
+    }
+
+    // POST /api/events/:id/settle/resume
+    if (
+      segments.length === 5 &&
+      segments[0] === 'api' &&
+      segments[1] === 'events' &&
+      segments[3] === 'settle' &&
+      segments[4] === 'resume' &&
+      method === 'POST'
+    ) {
+      const eventId = segments[2]!;
+      requireHostEvent(eventId, auth);
+      await readJsonBody(req, maxBodyBytes);
+      const details = await service.resumeSettlement(eventId);
+      sendJson(res, 200, details);
+      return;
+    }
+
+    // POST /api/events/:id/cancel
+    if (
+      segments.length === 4 &&
+      segments[0] === 'api' &&
+      segments[1] === 'events' &&
+      segments[3] === 'cancel' &&
+      method === 'POST'
+    ) {
+      const eventId = segments[2]!;
+      requireHostEvent(eventId, auth);
+      await readJsonBody(req, maxBodyBytes);
+      const details = await service.cancelEvent(eventId);
+      sendJson(res, 200, details);
+      return;
+    }
+
+    // POST /api/events/:id/anchor/retry
+    if (
+      segments.length === 5 &&
+      segments[0] === 'api' &&
+      segments[1] === 'events' &&
+      segments[3] === 'anchor' &&
+      segments[4] === 'retry' &&
+      method === 'POST'
+    ) {
+      const eventId = segments[2]!;
+      requireHostEvent(eventId, auth);
+      await readJsonBody(req, maxBodyBytes);
+      const event = await service.retryAnchor(eventId);
+      sendJson(res, 200, { event });
+      return;
+    }
+
+    // POST /api/payouts/:id/retry
+    if (
+      segments.length === 4 &&
+      segments[0] === 'api' &&
+      segments[1] === 'payouts' &&
+      segments[3] === 'retry' &&
+      method === 'POST'
+    ) {
+      const payoutId = segments[2]!;
+      const ownerEventId = service.getPayoutOwnerEventId(payoutId);
+      requireHostEvent(ownerEventId, auth);
+      await readJsonBody(req, maxBodyBytes);
+      const payout = await service.retryPayout(payoutId);
+      sendJson(res, 200, { payout });
+      return;
+    }
+
+    // GET /api/events/:id/proof/:rsvpId
+    if (
+      segments.length === 5 &&
+      segments[0] === 'api' &&
+      segments[1] === 'events' &&
+      segments[3] === 'proof' &&
+      method === 'GET'
+    ) {
+      const eventId = segments[2]!;
+      const rsvpId = segments[4]!;
+      sendJson(res, 200, service.getAttendanceProof(eventId, rsvpId));
       return;
     }
 
@@ -377,19 +696,23 @@ export function createTurnupHttpServer(
       return;
     }
 
-    // GET /api/reputation/:attendeeId
+    // GET /api/reputation/:pubkeyOrId
     if (
       method === 'GET' &&
       segments.length === 3 &&
       segments[0] === 'api' &&
       segments[1] === 'reputation'
     ) {
-      const attendeeId = segments[2]!;
-      sendJson(res, 200, { reputation: service.getReputation(attendeeId) });
+      const pubkeyOrId = segments[2]!;
+      sendJson(res, 200, { reputation: service.getReputation(pubkeyOrId) });
       return;
     }
 
-    sendJson(res, 404, { error: `Route not found: ${method} ${url.pathname}`, code: 'NOT_FOUND' });
+    sendJson(
+      res,
+      404,
+      errorBody('NOT_FOUND', `Route not found: ${method} ${url.pathname}`),
+    );
   };
 
   const server = createServer((req, res) => {

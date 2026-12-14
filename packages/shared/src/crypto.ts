@@ -2,18 +2,49 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import type { Hex } from './types.js';
 import { DEFAULT_QR_WINDOW_MS } from './types.js';
 
+const COMPRESSED_PUBKEY_RE = /^0x0[23][0-9a-f]{64}$/i;
+const STRICT_HEX_RE = /^0x([0-9a-fA-F]{2})*$/;
+
+export function isValidCompressedPubkey(value: unknown): value is Hex {
+  return typeof value === 'string' && COMPRESSED_PUBKEY_RE.test(value);
+}
+
+export function normalizeCompressedPubkey(value: string): Hex {
+  const trimmed = value.trim();
+  const prefixed = trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed : `0x${trimmed}`;
+  if (!COMPRESSED_PUBKEY_RE.test(prefixed)) {
+    throw new RangeError(
+      `Invalid 33-byte compressed secp256k1 pubkey: expected 0x02/0x03 + 64 hex chars`,
+    );
+  }
+  return `0x${prefixed.slice(2).toLowerCase()}` as Hex;
+}
+
 export function randomHex32(): Hex {
   return `0x${randomBytes(32).toString('hex')}`;
 }
 
+/**
+ * Compute SHA-256 hex digest.
+ * - `Uint8Array`: hashed directly.
+ * - `0x`-prefixed string: validated strictly as even-length hex bytes (throws on malformed hex!).
+ * - Any other string: hashed as UTF-8 bytes.
+ */
 export function sha256Hex(input: Hex | Uint8Array | string): Hex {
   const hash = createHash('sha256');
-  if (typeof input === 'string' && input.startsWith('0x')) {
+  if (typeof input === 'string' && (input.startsWith('0x') || input.startsWith('0X'))) {
+    if (!STRICT_HEX_RE.test(input)) {
+      throw new RangeError(`Malformed hex input to sha256Hex: "${input.slice(0, 32)}"`);
+    }
     hash.update(Buffer.from(input.slice(2), 'hex'));
   } else {
     hash.update(input);
   }
   return `0x${hash.digest('hex')}`;
+}
+
+export function sha256Utf8(text: string): Hex {
+  return `0x${createHash('sha256').update(text, 'utf8').digest('hex')}`;
 }
 
 export function generateHoldSecret(): { paymentPreimage: Hex; paymentHash: Hex } {
@@ -23,7 +54,17 @@ export function generateHoldSecret(): { paymentPreimage: Hex; paymentHash: Hex }
 }
 
 export function verifyPreimage(paymentPreimage: Hex, paymentHash: Hex): boolean {
+  if (!STRICT_HEX_RE.test(paymentPreimage) || !STRICT_HEX_RE.test(paymentHash)) {
+    return false;
+  }
   return sha256Hex(paymentPreimage).toLowerCase() === paymentHash.toLowerCase();
+}
+
+export function timingSafeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a.toLowerCase(), 'utf8');
+  const bufB = Buffer.from(b.toLowerCase(), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
 }
 
 export interface RotatingQrPayload {
@@ -77,6 +118,9 @@ export function verifyRotatingQr(params: {
       return { valid: false, reason: 'Malformed or mismatched event QR payload' };
     }
     explicitWindow = Number(parts[3]);
+    if (!Number.isInteger(explicitWindow) || explicitWindow < 0) {
+      return { valid: false, reason: 'Malformed QR window index' };
+    }
     candidateToken = parts[4] ?? '';
   }
 
@@ -110,38 +154,148 @@ export function signCheckinReceipt(params: {
 }
 
 export interface AttendanceLeaf {
+  rsvpId?: string;
   attendeeId: string;
   attendeePubkey: string;
   status: string;
   paymentHash: string | null;
 }
 
+export interface MerkleProofStep {
+  position: 'left' | 'right';
+  hash: Hex;
+}
+
+export interface AttendanceMerkleProof {
+  root: Hex;
+  leafHash: Hex;
+  index: number;
+  totalLeaves: number;
+  steps: MerkleProofStep[];
+}
+
+function compareBytewise(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function leafSortKey(leaf: AttendanceLeaf): string {
+  return leaf.rsvpId ?? `${leaf.attendeePubkey.toLowerCase()}\u0000${leaf.attendeeId}`;
+}
+
 /**
- * Deterministic SHA-256 Merkle root over sorted attendance outcomes.
- * Anchored in the CKB L1 Event Commitment Cell at event close.
+ * Domain-separated, length-prefixed binary leaf hash (collision-resistant even
+ * when attendeeId contains colons or arbitrary UTF-8).
+ */
+export function hashAttendanceLeaf(leaf: AttendanceLeaf): Hex {
+  const fields = [
+    leaf.rsvpId ?? '',
+    leaf.attendeeId,
+    leaf.attendeePubkey.toLowerCase(),
+    leaf.status,
+    (leaf.paymentHash ?? '').toLowerCase(),
+  ];
+  const hash = createHash('sha256');
+  hash.update(Buffer.from([0x00])); // Leaf domain separator
+  for (const field of fields) {
+    const buf = Buffer.from(field, 'utf8');
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(buf.length, 0);
+    hash.update(len);
+    hash.update(buf);
+  }
+  return `0x${hash.digest('hex')}`;
+}
+
+function hashInternalNode(left: Hex, right: Hex): Hex {
+  const hash = createHash('sha256');
+  hash.update(Buffer.from([0x01])); // Internal node domain separator
+  hash.update(Buffer.from(left.slice(2), 'hex'));
+  hash.update(Buffer.from(right.slice(2), 'hex'));
+  return `0x${hash.digest('hex')}`;
+}
+
+/**
+ * Deterministic SHA-256 Merkle root over bytewise-sorted attendance leaves.
+ * Promotes odd nodes rather than duplicating them (prevents CVE-2012-2459 second-preimage collisions).
  */
 export function computeAttendanceMerkleRoot(leaves: AttendanceLeaf[]): Hex {
   if (leaves.length === 0) {
-    return sha256Hex('turnup:empty-attendance');
+    return sha256Utf8('turnup:empty-attendance:v2');
   }
-  const sorted = [...leaves].sort((a, b) => a.attendeeId.localeCompare(b.attendeeId));
-  let layer: Hex[] = sorted.map((leaf) =>
-    sha256Hex(
-      `leaf:${leaf.attendeeId}:${leaf.attendeePubkey.toLowerCase()}:${leaf.status}:${leaf.paymentHash ?? 'none'}`,
-    ),
-  );
+  const sorted = [...leaves].sort((a, b) => compareBytewise(leafSortKey(a), leafSortKey(b)));
+  let layer: Hex[] = sorted.map(hashAttendanceLeaf);
 
   while (layer.length > 1) {
     const next: Hex[] = [];
     for (let i = 0; i < layer.length; i += 2) {
       const left = layer[i]!;
-      const right = layer[i + 1] ?? left;
-      next.push(sha256Hex(`node:${left}:${right}`));
+      const right = layer[i + 1];
+      next.push(right ? hashInternalNode(left, right) : left);
     }
     layer = next;
   }
 
   return layer[0]!;
+}
+
+/** Generate a verifiable Merkle inclusion proof for a specific leaf. */
+export function computeAttendanceMerkleProof(
+  leaves: AttendanceLeaf[],
+  targetKey: { rsvpId?: string; attendeeId?: string },
+): AttendanceMerkleProof | null {
+  if (leaves.length === 0) return null;
+  const sorted = [...leaves].sort((a, b) => compareBytewise(leafSortKey(a), leafSortKey(b)));
+  const index = sorted.findIndex((leaf) =>
+    targetKey.rsvpId ? leaf.rsvpId === targetKey.rsvpId : leaf.attendeeId === targetKey.attendeeId,
+  );
+  if (index === -1) return null;
+
+  let layer: Hex[] = sorted.map(hashAttendanceLeaf);
+  const leafHash = layer[index]!;
+  let idx = index;
+  const steps: MerkleProofStep[] = [];
+
+  while (layer.length > 1) {
+    const next: Hex[] = [];
+    for (let i = 0; i < layer.length; i += 2) {
+      const left = layer[i]!;
+      const right = layer[i + 1];
+      if (right) {
+        if (i === idx) {
+          steps.push({ position: 'right', hash: right });
+        } else if (i + 1 === idx) {
+          steps.push({ position: 'left', hash: left });
+        }
+        next.push(hashInternalNode(left, right));
+      } else {
+        // Odd node promoted directly — no sibling hash step needed
+        next.push(left);
+      }
+    }
+    idx = Math.floor(idx / 2);
+    layer = next;
+  }
+
+  return {
+    root: layer[0]!,
+    leafHash,
+    index,
+    totalLeaves: sorted.length,
+    steps,
+  };
+}
+
+export function verifyAttendanceMerkleProof(proof: AttendanceMerkleProof): boolean {
+  let current = proof.leafHash;
+  for (const step of proof.steps) {
+    current =
+      step.position === 'left'
+        ? hashInternalNode(step.hash, current)
+        : hashInternalNode(current, step.hash);
+  }
+  return current.toLowerCase() === proof.root.toLowerCase();
 }
 
 export function toHexUint(value: bigint | number): Hex {

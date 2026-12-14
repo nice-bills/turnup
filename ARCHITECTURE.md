@@ -1,6 +1,6 @@
-# Turnup — Core Architecture Specification
+# Turnup: Core Architecture Specification
 
-**Tagline:** *RSVP for free — unless you flake.*  
+**Tagline:** *RSVP for free: unless you flake.*  
 Programmable commitment & attendance rail built full-stack on **Nervos CKB L1** and **Fiber Network L2**.
 
 ---
@@ -59,7 +59,7 @@ Programmable commitment & attendance rail built full-stack on **Nervos CKB L1** 
 
 ## 2. Package Boundaries (Strict Ownership)
 
-- `packages/shared` — Shared TypeScript interfaces, canonical constants, SHA-256 preimage helpers, rotating HMAC QR helpers, deterministic Merkle root helper.
-- `packages/fiber` — Official `fnn v0.10.1` JSON-RPC client, Hold Invoice & Multi-Split Engine (`LiveFiberEngine`), deterministic in-memory simulator (`SimulatedFiberEngine`), plus `fnn` download & 5-node cluster orchestration scripts.
-- `packages/ckb` — Real Rust `no_std` RISC-V CKB Type Script (`contracts/turnup-registry`), binary cell codecs, `@ckb-ccc/core` Testnet anchoring/reputation client (`LiveCkbClient` + `OfflineCkbClient`), and Testnet contract deployer.
-- `packages/server` — Node 26 `node:sqlite` WAL persistence, `TurnupService` state machine, REST + SSE telemetry HTTP server, and full end-to-end integration tests.
+- `packages/shared`: Shared TypeScript interfaces, canonical constants, SHA-256 preimage helpers, rotating HMAC QR helpers, deterministic Merkle root helper.
+- `packages/fiber`: Official `fnn v0.10.1` JSON-RPC client, Hold Invoice & Multi-Split Engine (`LiveFiberEngine`), deterministic in-memory simulator (`SimulatedFiberEngine`), plus `fnn` download & 5-node cluster orchestration scripts.
+- `packages/ckb`: Real Rust `no_std` RISC-V CKB Type Script (`contracts/turnup-registry`), binary cell codecs, `@ckb-ccc/core` Testnet anchoring/reputation client (`LiveCkbClient` + `OfflineCkbClient`), and Testnet contract deployer.
+- `packages/server`: Node 26 `node:sqlite` WAL persistence, `TurnupService` state machine, REST + SSE telemetry HTTP server, and full end-to-end integration tests.
