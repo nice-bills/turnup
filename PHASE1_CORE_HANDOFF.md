@@ -1,6 +1,21 @@
 # Turnup Core (Phase 1) Complete Handoff
 
-Status: **Core complete, dual-reviewed (Round 1 + Confirming Round 2 by Claude Opus 5.5, all C1-C11 and B1-B3 closed), 71/71 tests passing.**
+Status: **Core complete, dual-reviewed (Round 1 + Confirming Round 2 by Claude Opus 5.5, all C1-C11 and B1-B3 closed), 71/71 tests passing, and 100% live-proven on public CKB Testnet + 5-node funded `fnn v0.10.1` Fiber channels.**
+
+## Live Public CKB Testnet & Fiber Proofs
+- **Deployed RISC-V Type Script (`turnup-registry`, 5,472 bytes, `data2`, immutable lock):**
+  - `codeHash`: `0x70be171f1b8a5f87e59da40c46b24a52563b05409ef47e1dbb22d94e36de35c4`
+  - Deploy TX: `https://pudge.explorer.nervos.org/transaction/0x09b46bdf9bd980cfdd45394963a49ec645ceb169c31482ea9bea401aee4b7808`
+  - Metadata: [deployment.testnet.json](/home/bills/code/turnup/packages/ckb/deployment.testnet.json)
+- **Live CKB-VM Verified Transactions ([prove-ckb-testnet.mjs](/home/bills/code/turnup/scripts/prove-ckb-testnet.mjs)):**
+  - Event Anchor (`Open`): `https://pudge.explorer.nervos.org/transaction/0x06f44c1e2a739939da2f3a01ffded71d43571e220f0023ccd80ccf17a03dd77b`
+  - Event Finalize (`Open -> Settled` + Merkle Root): `https://pudge.explorer.nervos.org/transaction/0xe5e0f173de4a9b136709d5bd9cc4f1ea3315cbd34a168ad89e6cda0885d3b28e`
+  - Reputation Create: `https://pudge.explorer.nervos.org/transaction/0x2b08dee39719f70bf55382201f649be995d6eaeb43fa5d6d04b8ee2de5ff6893`
+  - Reputation Update (post-restart outpoint recovery + monotonicity): `https://pudge.explorer.nervos.org/transaction/0xa40ce14f577636ba306c42d9735fcdfb6de120ea8855649dca7304e8ef82d264`
+- **Live 5-Node Funded `fnn v0.10.1` Testnet Cluster ([prove-fiber-testnet.mjs](/home/bills/code/turnup/scripts/prove-fiber-testnet.mjs)):**
+  - 4 dual-funded `ChannelReady` Testnet channels (`host`, `alice`, `bob`, `charlie` <-> `hub`), 400 CKB spendable each side.
+  - Alice Hold Invoice paid (`Received`) -> `cancel_invoice` in **3ms** with **$0.00 fee** exact rollback (`400 -> 400 CKB`).
+  - Bob Hold Invoice paid (`Received`) -> `settle_invoice(preimage)` in **2ms** (`Paid`) -> Hub -> Alice keysend payout with `custom_records` in **112ms** (`fee=0`, `0xa85bf33fb846ca1aa317d3342c88c6b29fb954654e89fc6ba003d4226c8b10f3`, Alice `400 -> 410 CKB`, Bob `400 -> 390 CKB`).
 
 ## Packages
 - `@turnup/shared` ([packages/shared](/home/bills/code/turnup/packages/shared)): Domain types, strict 33-byte compressed pubkey validation, strict `sha256Hex`, 10-second rotating HMAC-SHA256 QR, collision-free binary Merkle tree + verifiable inclusion proofs. (6/6 tests)

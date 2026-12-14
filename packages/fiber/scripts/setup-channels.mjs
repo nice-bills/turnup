@@ -282,8 +282,24 @@ async function fetchNodeInfo(node) {
 async function checkBalances(nodes) {
   const hub = nodes.find((node) => node.id === 'hub');
   const peers = nodes.filter((node) => node.id !== 'hub');
-  const requirements = new Map();
+  const peersNeedingChannels = [];
   for (const peer of peers) {
+    const existing = (await listChannels(peer, false)).some(
+      (channel) =>
+        samePubkey(channel.pubkey, hub.pubkeyRaw) &&
+        channelStateName(channel) === 'ChannelReady',
+    );
+    if (!existing) {
+      peersNeedingChannels.push(peer);
+    }
+  }
+  if (peersNeedingChannels.length === 0) {
+    console.log('\nAll 4 peer channels are already ChannelReady; skipping on-chain balance check.');
+    return;
+  }
+
+  const requirements = new Map();
+  for (const peer of peersNeedingChannels) {
     requirements.set(
       peer.id,
       CHANNEL_SHANNONS + FEE_BUFFER_SHANNONS,
@@ -291,15 +307,15 @@ async function checkBalances(nodes) {
   }
   requirements.set(
     hub.id,
-    AUTO_ACCEPT_SHANNONS * BigInt(peers.length) + FEE_BUFFER_SHANNONS,
+    AUTO_ACCEPT_SHANNONS * BigInt(peersNeedingChannels.length) + FEE_BUFFER_SHANNONS,
   );
 
   console.log(
-    `\nChecking CKB Testnet balances via ${CKB_RPC_URL} (channel=${CHANNEL_CKB} CKB, hub auto-accept=${AUTO_ACCEPT_CKB} CKB x ${peers.length})`,
+    `\nChecking CKB Testnet balances via ${CKB_RPC_URL} (channel=${CHANNEL_CKB} CKB, hub auto-accept=${AUTO_ACCEPT_CKB} CKB x ${peersNeedingChannels.length})`,
   );
 
   const insufficient = [];
-  for (const node of nodes) {
+  for (const node of [hub, ...peersNeedingChannels]) {
     const required = requirements.get(node.id) ?? 0n;
     if (!node.lockScript) {
       console.warn(`  ${node.id}: no default_funding_lock_script in node_info`);
@@ -614,6 +630,30 @@ async function main() {
   }
 
   await waitForChannelsReady(nodes);
+
+  // Ensure every ready channel's announced tlc_expiry_delta <= fnn's
+  // DEFAULT_TLC_EXPIRY_DELTA (4h = 14400000ms = 0xdbba00), otherwise fnn
+  // pathfinding rejects the edge.
+  const MAX_CHANNEL_TLC_DELTA = 14_400_000n;
+  for (const node of nodes) {
+    const channels = await listChannels(node, false);
+    for (const channel of channels) {
+      if (channelStateName(channel) !== 'ChannelReady') continue;
+      const curDelta = BigInt(channel.tlc_expiry_delta ?? '0x0');
+      if (curDelta > MAX_CHANNEL_TLC_DELTA) {
+        await nodeRpc(node, 'update_channel', [
+          {
+            channel_id: channel.channel_id,
+            enabled: true,
+            tlc_expiry_delta: toHexUint(MAX_CHANNEL_TLC_DELTA),
+          },
+        ]);
+        console.log(
+          `  ${node.id}: updated channel ${channel.channel_id} tlc_expiry_delta -> ${MAX_CHANNEL_TLC_DELTA}ms`,
+        );
+      }
+    }
+  }
 
   const output = {
     network: 'testnet',

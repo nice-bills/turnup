@@ -13,15 +13,15 @@ mod sys {
     };
 
     pub const SYS_EXIT: u64 = 93;
+    pub const SYS_LOAD_SCRIPT: u64 = 2052;
     pub const SYS_LOAD_CELL_BY_FIELD: u64 = 2081;
-    pub const SYS_LOAD_SCRIPT: u64 = 2084;
     pub const SYS_LOAD_CELL_DATA: u64 = 2092;
 
     pub const SOURCE_INPUT: u64 = 1;
     pub const SOURCE_GROUP_INPUT: u64 = 0x0100_0000_0000_0001;
     pub const SOURCE_GROUP_OUTPUT: u64 = 0x0100_0000_0000_0002;
 
-    pub const CELL_FIELD_LOCK_HASH: u64 = 1;
+    pub const CELL_FIELD_LOCK_HASH: u64 = 3;
 
     pub const MAX_CELLS: usize = 16;
     pub const MAX_DATA_LEN: usize = if EVENT_CELL_SIZE > REPUTATION_CELL_SIZE {

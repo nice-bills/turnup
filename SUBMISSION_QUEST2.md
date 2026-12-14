@@ -91,13 +91,12 @@ Our sizing uses a bottom-up model anchored on recurring seat-limited events and 
 ---
 
 ### 10. Validation and traction
-*(Update this box before Friday's final submission with any real organizer interviews or test events you run this week!)*
-
-During the hackathon we validated the end-to-end protocol mechanics against real infrastructure:
-- Built and verified the full core protocol (41/41 automated unit, Rust contract, and cross-package integration tests passing).
-- Spun up a live 5-node official `fnn v0.10.1` Fiber cluster against public CKB Testnet (`testnet.ckbapp.dev`) and verified real Hold Invoice creation (`fibt1...` with `payment_hash` + `sha256` and withheld preimage), status transitions, and zero-fee `cancel_invoice` execution.
-- Compiled and tested our 4.7 KB `no_std` RISC-V CKB Type Script (`turnup-registry`) enforcing immutable event rules and monotonic attendance reputation.
-- Next (before submission close): deploying the live hosted sandbox + running live test RSVPs and gathering structured feedback from local developer meetup organizers.
+During the hackathon we validated the protocol end-to-end against real public CKB Testnet, funded Fiber channels, and adversarial attack testing:
+- Built and verified the full core across 4 packages (`@turnup/shared`, `@turnup/fiber`, `@turnup/ckb`, `@turnup/server`) with **71/71 automated tests passing** (17 Rust RISC-V contract tests, 11 CKB TypeScript tests including live Testnet RPC queries, 10 Fiber tests, 6 shared crypto/Merkle tests, and 27 server integration and security tests).
+- Deployed our 5.4 KB `turnup-registry` Rust `no_std` RISC-V Type Script to public CKB Testnet (`0x09b46bdf9bd980cfdd45394963a49ec645ceb169c31482ea9bea401aee4b7808`) and executed real CKB-VM validated Event Anchor, Event Settle, Reputation Create, and post-restart Reputation Update transactions on-chain.
+- Funded a live 5-node official `fnn v0.10.1` Fiber cluster on CKB Testnet with 4 dual-funded `ChannelReady` channels and proved real Hold Invoice locking (`Received`), zero-fee check-in cancellation (**3ms**, exact 0 CKB delta), no-show preimage settlement (**2ms**), and instant keysend split payout with `custom_records` (**112ms**, 0 fee, exact channel balance shift).
+- Ran two rounds of adversarial exploit testing against the core server (covering sponsor pool drain, remote check-in spoofing, early-cancel bypass, concurrent overbooking, mid-settlement crash recovery, pubkey impersonation, and payout double-spend retries) and closed every finding with regression tests.
+- We have not yet run a live public event with external attendees; before final submission we are shipping the web UI, hosting the live Testnet sandbox, and collecting structured feedback from recurring meetup hosts.
 
 ---
 
@@ -147,17 +146,17 @@ Fiber Network is not an interchangeable payment option here: **two specific Fibe
 ### 14. Technical implementation and roadmap
 **Current stack & CKB/Fiber tooling:**
 - **Fiber L2:** Official `fnn v0.10.1` (`new_invoice` Hold Invoices, `get_invoice`, `cancel_invoice`, `settle_invoice`, `send_payment` keysend with `custom_records`, `list_channels`, `open_channel`) + custom TypeScript RPC client (`@turnup/fiber`) + 5-node cluster automation scripts.
-- **CKB L1:** Custom **Rust `no_std` RISC-V Type Script** (`turnup-registry`, 4.7 KB compiled to `riscv64imac-unknown-none-elf`, zero external crates, direct CKB-VM syscalls) + `@ckb-ccc/core` Testnet client & deployer (`@turnup/ckb`) + deterministic binary codecs.
+- **CKB L1:** Custom **Rust `no_std` RISC-V Type Script** (`turnup-registry`, 5.4 KB compiled to `riscv64imac-unknown-none-elf`, zero external crates, direct CKB-VM syscalls) + `@ckb-ccc/core` Testnet client & deployer (`@turnup/ckb`) + deterministic binary codecs.
 - **Core Backend:** TypeScript monorepo (`pnpm`), Node 26 native `node:sqlite` WAL persistence, rotating 10-second HMAC-SHA256 anti-screenshot QR verifier, waitlist auto-swap engine, BigInt exact-conservation payout splitter, and REST + live SSE telemetry API (`@turnup/server`).
 
 **What currently works (verified today):**
-- Full core protocol across all 4 packages (`@turnup/shared`, `@turnup/fiber`, `@turnup/ckb`, `@turnup/server`) with **41/41 passing tests** (13 Rust contract tests, 9 CKB TS tests including live Testnet RPC tip queries, 6 Fiber tests, 13 Server & full cross-package integration tests).
-- Verified live 5-node `fnn v0.10.1` startup against public CKB Testnet (`testnet.ckbapp.dev`) executing real Hold Invoice creation, status polling, and zero-fee cancellation.
+- Full core protocol across all 4 packages (`@turnup/shared`, `@turnup/fiber`, `@turnup/ckb`, `@turnup/server`) with **71/71 passing tests** (17 Rust contract tests, 11 CKB TS tests including live Testnet RPC tip queries, 10 Fiber tests, 6 shared crypto tests, 27 Server & full cross-package integration/security tests).
+- Deployed `turnup-registry` to public CKB Testnet (`codeHash: 0x70be171f1b8a5f87e59da40c46b24a52563b05409ef47e1dbb22d94e36de35c4`, deploy tx `0x09b46bdf9bd980cfdd45394963a49ec645ceb169c31482ea9bea401aee4b7808`) and verified live CKB-VM execution for Event Anchor, Event Finalize, Reputation Create, and post-restart Reputation Update.
+- Verified live 5-node funded `fnn v0.10.1` Fiber cluster on CKB Testnet with 4 `ChannelReady` channels executing real Hold Invoice locking, 3ms $0-fee `cancel_invoice`, 2ms `settle_invoice`, and 112ms keysend split payouts with `custom_records`.
 
 **What is currently in progress / remaining before final submission (Dec 18):**
-- Independent core security review & hardening (in progress right now).
 - Full consumer web UI (Event Creation, Public RSVP Page, Door Rotating QR Kiosk, Attendee Show-Up Passport, and Live Fiber & CKB Inspector).
-- Deploying `turnup-registry` to public CKB Testnet + hosting the live 5-node Fiber Testnet cluster and web app publicly (via Modal/VPS) with live Testnet Explorer links and recorded demo video.
+- Public hosting of the web app and live Testnet sandbox + recorded demo video.
 
 **Post-hackathon roadmap:**
 - Passkey wallet + Fiber LSP integration (Clasp / CKB KeyWay) for 1-click non-custodial mobile RSVPs.

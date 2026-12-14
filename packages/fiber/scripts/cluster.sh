@@ -35,15 +35,17 @@ write_config() {
   cat > "${dir}/config.yml" <<EOF
 fiber:
   listening_addr: "/ip4/127.0.0.1/tcp/${p2p_port}"
-  announce_listening_addr: false
+  announce_listening_addr: true
   announce_private_addr: true
   bootnode_addrs: []
-  announced_addrs: []
-  auto_announce_node: false
+  announced_addrs:
+    - "/ip4/127.0.0.1/tcp/${p2p_port}"
+  auto_announce_node: true
+  announced_node_name: "${id}"
   chain: testnet
   open_channel_auto_accept_min_ckb_funding_amount: 10000000000
   auto_accept_channel_ckb_funding_amount: ${AUTO_ACCEPT_SHANNONS}
-  tlc_expiry_delta: 86400000
+  tlc_expiry_delta: 14400000
   scripts:
     - name: FundingLock
       script:

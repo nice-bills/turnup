@@ -95,8 +95,15 @@ export async function deployRegistryContract(
     const address = await signer.getRecommendedAddressObj();
     const deployerAddress = address.toString();
 
+    // Place contract binary under an unspendable lock so future deployer txs
+    // cannot accidentally consume the contract code cell as capacity.
+    const immutableCodeLock = new ccc.Script(
+      '0x0000000000000000000000000000000000000000000000000000000000000000',
+      'data',
+      '0x',
+    );
     const tx = ccc.Transaction.from({
-      outputs: [{ lock: address.script }],
+      outputs: [{ lock: immutableCodeLock }],
       outputsData: [dataHex],
     });
     await tx.completeInputsByCapacity(signer);

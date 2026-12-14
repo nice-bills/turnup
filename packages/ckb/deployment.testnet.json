@@ -1,0 +1,14 @@
+{
+  "network": "testnet",
+  "codeHash": "0x70be171f1b8a5f87e59da40c46b24a52563b05409ef47e1dbb22d94e36de35c4",
+  "hashType": "data2",
+  "depOutPoint": {
+    "txHash": "0x09b46bdf9bd980cfdd45394963a49ec645ceb169c31482ea9bea401aee4b7808",
+    "index": 0
+  },
+  "deployerAddress": "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqtzh0qgdttyyj75ppfl0l86w8j98jfwaxc8afzhx",
+  "txHash": "0x09b46bdf9bd980cfdd45394963a49ec645ceb169c31482ea9bea401aee4b7808",
+  "explorerUrl": "https://pudge.explorer.nervos.org/transaction/0x09b46bdf9bd980cfdd45394963a49ec645ceb169c31482ea9bea401aee4b7808",
+  "deployedAt": "2026-12-14T22:21:05.082Z",
+  "binarySize": 5472
+}
