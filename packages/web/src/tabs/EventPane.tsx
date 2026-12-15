@@ -218,7 +218,15 @@ export function EventPane({ scene, renderer, selected, setSelected, goTab, onCre
   } else if (me.status === 'pending_hold') {
     hl = 'Pay the hold to lock it';
     sub = `Scan with a Fiber wallet. ${ckbLabel(me.requiredStakeShannons)} is held, not spent, and released when you check in.`;
-    actions = <InvoicePanel guest={me} now={now} onRelease={canCancel ? release : null} busy={busy === 'release'} />;
+    actions = (
+      <InvoicePanel
+        guest={me}
+        now={now}
+        onRelease={canCancel ? release : null}
+        busy={busy === 'release'}
+        rsvpSecret={keys?.rsvpSecret ?? null}
+      />
+    );
   } else if (me.status === 'held' || me.status === 'vip_confirmed') {
     hl = me.status === 'held' ? 'Your seat is held' : 'Your seat is confirmed';
     sub =
@@ -380,16 +388,39 @@ function InvoicePanel({
   now,
   onRelease,
   busy,
+  rsvpSecret,
 }: {
   guest: GuestRecord;
   now: number;
   onRelease: (() => void) | null;
   busy: boolean;
+  rsvpSecret: string | null;
 }) {
+  const t = useTurnup();
+  const [paying, setPaying] = useState(false);
   const invoice = guest.invoiceAddress ?? null;
   if (!invoice) {
     return <p className="meta small">Open this device again to see the hold invoice.</p>;
   }
+  const builtInPayer = Boolean(
+    t.inspector?.participants.some(
+      (p) => p.role !== 'hub' && p.pubkey.toLowerCase() === guest.attendeePubkey.toLowerCase(),
+    ),
+  );
+  const canSandboxPay = Boolean(t.health?.publicSandbox && rsvpSecret && builtInPayer);
+  const payFromSandbox = async () => {
+    if (!rsvpSecret) return;
+    setPaying(true);
+    try {
+      await api.sandboxPayRsvp(guest.id, rsvpSecret);
+      t.toast('Hold locked via Testnet Fiber wallet.');
+      await t.refresh();
+    } catch (err) {
+      t.fail(err);
+    } finally {
+      setPaying(false);
+    }
+  };
   return (
     <div className="invoice" data-testid="invoice-panel">
       <QrSvg value={invoice} label="Hold invoice" className="invoice-qr" />
@@ -412,6 +443,17 @@ function InvoicePanel({
           {invoice}
         </div>
         <div className="actions tight">
+          {canSandboxPay && (
+            <button
+              className="btn small"
+              type="button"
+              onClick={() => void payFromSandbox()}
+              disabled={paying}
+              data-testid="sandbox-pay"
+            >
+              {paying ? 'Paying' : 'Pay from Testnet wallet'}
+            </button>
+          )}
           <CopyText value={invoice} label="Copy invoice" />
           {onRelease && (
             <button className="tlink" onClick={onRelease} disabled={busy}>

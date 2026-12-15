@@ -12,7 +12,7 @@ import type {
   AttendanceProofResult, CancelRsvpOptions, CancelRsvpResult, CheckInAttendeeInput,
   CheckInResult, CreateEventInput, CreateEventResult, EventDetails, EventStats,
   PlannedPayoutPreview, RsvpForEventInput, RsvpResult, SettlementPreview,
-  SponsorFundingResult, SweepResult, TelemetryListener, TurnupServiceOptions,
+  SandboxPayResult, SponsorFundingResult, SweepResult, TelemetryListener, TurnupServiceOptions,
 } from './types.js';
 
 export {
@@ -20,6 +20,7 @@ export {
   type PublicTurnupEvent, type TurnupServiceOptions, type CreateEventInput, type CreateEventResult,
   type RsvpForEventInput, type RsvpResult, type CheckInAttendeeInput, type CancelRsvpOptions,
   type EventStats, type EventDetails, type CancelRsvpResult, type CheckInResult,
+  type SandboxPayResult,
   type SponsorFundingResult, type PlannedPayoutPreview, type SettlementPreview,
   type AttendanceProofResult, type SweepResult, type TelemetryListener,
 };
@@ -63,6 +64,7 @@ export class TurnupService {
 
   rsvpForEvent(input: RsvpForEventInput): Promise<RsvpResult> { return rsvps.rsvpForEvent(this.ctx, input); }
   syncExternalHoldPayment(rsvpId: string): Promise<PublicRsvpRecord> { return rsvps.syncExternalHoldPayment(this.ctx, rsvpId); }
+  sandboxPayHold(rsvpId: string, rsvpSecret: string): Promise<SandboxPayResult> { return rsvps.sandboxPayHold(this.ctx, rsvpId, rsvpSecret); }
   sweepExpiredHolds(eventId?: string): Promise<SweepResult> { return rsvps.sweepExpiredHolds(this.ctx, eventId); }
   cancelRsvpEarly(rsvpId: string, options: CancelRsvpOptions = {}): Promise<CancelRsvpResult> { return rsvps.cancelRsvpEarly(this.ctx, rsvpId, options); }
   getLiveDoorQr(eventId: string, nowMs?: number) { return rsvps.getLiveDoorQr(this.ctx, eventId, nowMs); }

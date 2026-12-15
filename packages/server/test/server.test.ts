@@ -2757,3 +2757,160 @@ test('Auth/Runtime hardening: admin rejects ?token= query param and runtime reje
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Public sandbox endpoints are gated by publicSandbox and enforce secret and host auth', async () => {
+  const disabledCtx = createContext();
+  const enabledCtx = createContext();
+  const disabledServer = createTurnupHttpServer(disabledCtx.service, {
+    demoMode: false,
+    publicSandbox: false,
+  });
+  const enabledServer = createTurnupHttpServer(enabledCtx.service, {
+    demoMode: false,
+    publicSandbox: true,
+  });
+  try {
+    await new Promise<void>((resolve) => disabledServer.listen(0, '127.0.0.1', () => resolve()));
+    await new Promise<void>((resolve) => enabledServer.listen(0, '127.0.0.1', () => resolve()));
+    const disabledBase = `http://127.0.0.1:${(disabledServer.address() as AddressInfo).port}`;
+    const enabledBase = `http://127.0.0.1:${(enabledServer.address() as AddressInfo).port}`;
+
+    const disabledEvent = await createBasicEvent(disabledCtx, {
+      splitMode: 'sponsor_boosted',
+      sponsorPoolShannons: '500',
+    });
+    const disabledHealth = (await (await fetch(`${disabledBase}/api/health`)).json()) as {
+      publicSandbox: boolean;
+    };
+    assert.equal(disabledHealth.publicSandbox, false);
+
+    const disabledPay = await fetch(`${disabledBase}/api/rsvps/rsvp_x/sandbox-pay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rsvpSecret: 'secret' }),
+    });
+    assert.equal(disabledPay.status, 403);
+    assert.equal(((await disabledPay.json()) as { code: string }).code, 'SANDBOX_DISABLED');
+
+    const disabledClose = await fetch(`${disabledBase}/api/events/${disabledEvent.event.id}/sandbox-close-doors`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Host-Token': disabledEvent.hostToken },
+      body: '{}',
+    });
+    assert.equal(disabledClose.status, 403);
+    assert.equal(((await disabledClose.json()) as { code: string }).code, 'SANDBOX_DISABLED');
+
+    const disabledFund = await fetch(`${disabledBase}/api/events/${disabledEvent.event.id}/sponsor/fund`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Host-Token': disabledEvent.hostToken },
+      body: JSON.stringify({ sandboxPay: true }),
+    });
+    assert.equal(disabledFund.status, 403);
+    assert.equal(((await disabledFund.json()) as { code: string }).code, 'SANDBOX_DISABLED');
+
+    const enabledHealth = (await (await fetch(`${enabledBase}/api/health`)).json()) as {
+      publicSandbox: boolean;
+    };
+    assert.equal(enabledHealth.publicSandbox, true);
+
+    const now = enabledCtx.clock.now;
+    const createRes = await fetch(`${enabledBase}/api/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Sandbox Night',
+        venue: 'Test Hall',
+        hostPubkey: HOST_PUBKEY,
+        capacity: 4,
+        stakeShannons: '1000',
+        splitMode: 'attendee_pool',
+        startsAt: now - 60_000,
+        checkinCutoffAt: now + 2 * 60 * 60 * 1000,
+        earlyCancelDeadlineAt: now + 30 * 60 * 1000,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as {
+      event: { id: string; checkinCutoffAt: number };
+      hostToken: string;
+    };
+
+    const rsvpRes = await fetch(`${enabledBase}/api/events/${created.event.id}/rsvp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(attendee('a')),
+    });
+    assert.equal(rsvpRes.status, 201);
+    const rsvpBody = (await rsvpRes.json()) as {
+      rsvp: { id: string; status: string; invoiceAddress: string | null };
+      rsvpSecret: string;
+    };
+    assert.equal(rsvpBody.rsvp.status, 'pending_hold');
+    assert.ok(rsvpBody.rsvp.invoiceAddress);
+
+    const noSecretPay = await fetch(`${enabledBase}/api/rsvps/${rsvpBody.rsvp.id}/sandbox-pay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(noSecretPay.status, 401);
+
+    const wrongSecretPay = await fetch(`${enabledBase}/api/rsvps/${rsvpBody.rsvp.id}/sandbox-pay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rsvpSecret: 'wrong-secret' }),
+    });
+    assert.equal(wrongSecretPay.status, 401);
+
+    const paidRes = await fetch(`${enabledBase}/api/rsvps/${rsvpBody.rsvp.id}/sandbox-pay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Rsvp-Secret': rsvpBody.rsvpSecret },
+      body: '{}',
+    });
+    assert.equal(paidRes.status, 200);
+    const paidBody = (await paidRes.json()) as { rsvp: { status: string; invoiceStatus: string | null } };
+    assert.equal(paidBody.rsvp.status, 'held');
+    assert.equal(paidBody.rsvp.invoiceStatus, 'Received');
+
+    const noHostClose = await fetch(`${enabledBase}/api/events/${created.event.id}/sandbox-close-doors`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(noHostClose.status, 401);
+
+    const closeRes = await fetch(`${enabledBase}/api/events/${created.event.id}/sandbox-close-doors`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Host-Token': created.hostToken },
+      body: '{}',
+    });
+    assert.equal(closeRes.status, 200);
+    const closeBody = (await closeRes.json()) as { ok: boolean; offsetMs: number; now: number };
+    assert.equal(closeBody.ok, true);
+    assert.ok(closeBody.now > created.event.checkinCutoffAt);
+    assert.equal(enabledCtx.service.getEventDetails(created.event.id).event.phase, 'cutoff_passed');
+
+    const sponsorEvent = await createBasicEvent(enabledCtx, {
+      splitMode: 'sponsor_boosted',
+      sponsorPoolShannons: '500',
+    });
+    const fundRes = await fetch(`${enabledBase}/api/events/${sponsorEvent.event.id}/sponsor/fund`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Host-Token': sponsorEvent.hostToken },
+      body: JSON.stringify({ sandboxPay: true }),
+    });
+    assert.equal(fundRes.status, 200);
+    assert.equal(((await fundRes.json()) as { funded: boolean }).funded, true);
+  } finally {
+    await new Promise<void>((resolve) => {
+      disabledServer.close(() => resolve());
+      disabledServer.closeAllConnections?.();
+    });
+    await new Promise<void>((resolve) => {
+      enabledServer.close(() => resolve());
+      enabledServer.closeAllConnections?.();
+    });
+    disabledCtx.db.close();
+    enabledCtx.db.close();
+  }
+});

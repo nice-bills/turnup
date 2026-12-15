@@ -60,6 +60,7 @@ const runtime = createTurnupRuntime({
   httpOptions: {
     demoMode: true,
     adminToken: ADMIN_TOKEN,
+    publicSandbox: true,
   },
 });
 

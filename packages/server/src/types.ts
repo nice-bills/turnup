@@ -97,6 +97,10 @@ export interface CheckInAttendeeInput {
   hostOverride?: boolean;
 }
 
+export interface SandboxPayResult {
+  rsvp: PublicRsvpRecord;
+}
+
 export interface CancelRsvpOptions {
   rsvpSecret?: string;
   /** Set only by the HTTP layer after verifying host token. */

@@ -13,7 +13,7 @@ import {
 } from './types.js';
 import type {
   CancelRsvpOptions, CancelRsvpResult, CheckInAttendeeInput, CheckInResult,
-  RsvpForEventInput, RsvpResult, SweepResult,
+  RsvpForEventInput, RsvpResult, SandboxPayResult, SweepResult,
 } from './types.js';
 
 function lockHoldRsvp(
@@ -256,6 +256,55 @@ export async function syncExternalHoldPayment(ctx: ServiceContext, rsvpId: strin
     }
     ctx.persistEngines();
     return toPublicRsvp(ctx.db.getRsvp(rsvp.id)!);
+  });
+}
+
+export async function sandboxPayHold(
+  ctx: ServiceContext, rsvpId: string, rsvpSecret: string,
+): Promise<SandboxPayResult> {
+  const initial = ctx.db.getRsvp(rsvpId);
+  if (!initial) throw new TurnupError(404, 'RSVP_NOT_FOUND', `RSVP not found: ${rsvpId}`);
+  if (!ctx.verifyRsvpSecret(initial, rsvpSecret)) {
+    throw new TurnupError(401, 'UNAUTHORIZED', 'Valid rsvpSecret required');
+  }
+  return ctx.withEventLock(initial.eventId, async () => {
+    const rsvp = ctx.db.getRsvp(rsvpId);
+    if (!rsvp) throw new TurnupError(404, 'RSVP_NOT_FOUND', `RSVP not found: ${rsvpId}`);
+    if (!ctx.verifyRsvpSecret(rsvp, rsvpSecret)) {
+      throw new TurnupError(401, 'UNAUTHORIZED', 'Valid rsvpSecret required');
+    }
+    if (rsvp.status !== 'pending_hold' || !rsvp.invoiceAddress || !rsvp.paymentHash) {
+      throw new TurnupError(409, 'INVALID_RSVP_STATE', `RSVP is ${rsvp.status}, not pending_hold with an invoice`);
+    }
+    const participant = ctx.fiber
+      .getParticipants()
+      .find((p) => p.role !== 'hub' && p.pubkey.toLowerCase() === rsvp.attendeePubkey.toLowerCase());
+    if (!participant) {
+      throw new TurnupError(400, 'INVALID_SANDBOX_PAYER', 'Only built-in Testnet cluster participants can use sandbox pay');
+    }
+    let paid: { status: FiberInvoiceStatus };
+    try {
+      paid = await ctx.fiber.payHoldInvoiceFromNode({
+        payerNodeId: participant.id,
+        invoiceAddress: rsvp.invoiceAddress,
+        paymentHash: rsvp.paymentHash,
+      });
+    } catch (err) {
+      ctx.emitTelemetry('settle_error', `Sandbox hold payment failed for ${rsvp.attendeeName}`, rsvp.eventId, {
+        rsvpId: rsvp.id, error: safeErrorMessage(err),
+      });
+      throw new TurnupError(502, 'HOLD_PAYMENT_FAILED', `Hold payment failed: ${safeErrorMessage(err)}`);
+    }
+    ctx.persistEngines();
+    if (paid.status !== 'Received' && paid.status !== 'Paid') {
+      throw new TurnupError(502, 'HOLD_PAYMENT_FAILED', `Hold payment did not reach Received state (got ${paid.status})`);
+    }
+    lockHoldRsvp(
+      ctx, rsvp.eventId, rsvp, paid.status,
+      `Hold locked for ${rsvp.attendeeName} via Testnet wallet ${participant.id}`,
+      ctx.currentNow(),
+    );
+    return { rsvp: toPublicRsvp(ctx.db.getRsvp(rsvpId)!) };
   });
 }
 

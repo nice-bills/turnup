@@ -18,6 +18,7 @@ export interface HttpServerOptions {
   staticDir?: string | null;
   requireAdminForCreate?: boolean;
   createEventRateLimit?: { max: number; windowMs: number };
+  publicSandbox?: boolean;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -209,11 +210,15 @@ export function createTurnupHttpServer(service: TurnupService, options: HttpServ
   const sseKeepAliveMs = options.sseKeepAliveMs ?? 15_000;
   const sseBacklogLimit = options.sseBacklogLimit ?? 50;
   const demoMode = options.demoMode ?? process.env.TURNUP_DEMO_MODE === '1';
+  const publicSandbox = options.publicSandbox ?? process.env.TURNUP_PUBLIC_SANDBOX === '1';
   const adminToken = options.adminToken ?? process.env.TURNUP_ADMIN_TOKEN ?? '';
   const requireAdminForCreate = options.requireAdminForCreate ?? process.env.TURNUP_REQUIRE_ADMIN_FOR_CREATE === '1';
   const createRateMax = options.createEventRateLimit?.max ?? 30;
   const createRateWindowMs = options.createEventRateLimit?.windowMs ?? 10 * 60 * 1000;
   const createTimestamps: number[] = [];
+  const sandboxRateMax = 30;
+  const sandboxRateWindowMs = 60_000;
+  const sandboxTimestamps: number[] = [];
   const staticDir = options.staticDir === undefined ? resolveDefaultStaticDir() : options.staticDir;
 
   const isAdmin = (auth: RequestAuth): boolean =>
@@ -257,6 +262,19 @@ export function createTurnupHttpServer(service: TurnupService, options: HttpServ
     createTimestamps.push(now);
   };
 
+  const requirePublicSandbox = (): void => {
+    if (!publicSandbox) throw new TurnupError(403, 'SANDBOX_DISABLED', 'Public sandbox mode is disabled');
+  };
+
+  const checkSandboxRateLimit = (): void => {
+    const now = Date.now();
+    while (sandboxTimestamps.length > 0 && now - sandboxTimestamps[0]! > sandboxRateWindowMs) sandboxTimestamps.shift();
+    if (sandboxTimestamps.length >= sandboxRateMax) {
+      throw new TurnupError(429, 'RATE_LIMITED', 'Public sandbox rate limit exceeded; retry shortly');
+    }
+    sandboxTimestamps.push(now);
+  };
+
   const tryServeStatic = (pathname: string, res: ServerResponse): boolean => {
     if (!staticDir || pathname.startsWith('/api/') || pathname === '/api') return false;
     const safeRoot = resolve(staticDir);
@@ -290,7 +308,7 @@ export function createTurnupHttpServer(service: TurnupService, options: HttpServ
   const routes: RouteDef[] = [
     route('GET', '/api/health', ({ req, res }) => sendJson(res, 200, {
       ok: true, service: 'turnup-server', fiberMode: service.fiber.mode, ckbMode: service.ckb.mode,
-      demoMode, clockOffsetMs: service.getClockOffset(), timestamp: service.currentNow(),
+      demoMode, publicSandbox, clockOffsetMs: service.getClockOffset(), timestamp: service.currentNow(),
       lanOrigin: resolveLanOrigin(req),
     })),
     route('GET', '/api/inspector', async ({ res }) => sendJson(res, 200, await service.getInspectorState())),
@@ -377,9 +395,28 @@ export function createTurnupHttpServer(service: TurnupService, options: HttpServ
     route('POST', '/api/events/:id/sponsor/fund', async ({ req, res, auth, params }) => {
       requireHostEvent(params.id!, auth);
       const body = await readJsonBody(req, maxBodyBytes);
+      if (body.sandboxPay === true) {
+        requirePublicSandbox();
+        checkSandboxRateLimit();
+        sendJson(res, 200, await service.fundSponsorPool(params.id!, { payerNodeId: 'host' }));
+        return;
+      }
       const payerNodeId = asStringOrUndefined(body.payerNodeId);
       if (payerNodeId) requireDemoAdmin(auth, 'payerNodeId');
       sendJson(res, 200, await service.fundSponsorPool(params.id!, { payerNodeId }));
+    }),
+    route('POST', '/api/events/:id/sandbox-close-doors', ({ res, auth, params }) => {
+      requirePublicSandbox();
+      checkSandboxRateLimit();
+      const event = requireHostEvent(params.id!, auth);
+      const now = service.currentNow();
+      let offsetMs = service.getClockOffset();
+      let outNow = now;
+      if (now <= event.checkinCutoffAt) {
+        offsetMs = offsetMs + (event.checkinCutoffAt - now) + 2_000;
+        outNow = service.setClockOffset(offsetMs);
+      }
+      sendJson(res, 200, { ok: true, offsetMs, now: outNow });
     }),
     route('POST', '/api/events/:id/rsvp', async ({ req, res, auth, params }) => {
       const body = await readJsonBody(req, maxBodyBytes);
@@ -394,7 +431,7 @@ export function createTurnupHttpServer(service: TurnupService, options: HttpServ
         attendeeCkbAddress: getString(body, 'attendeeCkbAddress'),
         identityToken: asStringOrUndefined(body.identityToken) ?? headerValue(req, 'x-identity-token') ?? undefined,
         demoAdminVerified,
-        allowDemoPersonaWithoutToken: demoMode,
+        allowDemoPersonaWithoutToken: demoMode || publicSandbox,
         autoPayFromNodeId,
       };
       sendJson(res, 201, await service.rsvpForEvent(input));
@@ -404,6 +441,14 @@ export function createTurnupHttpServer(service: TurnupService, options: HttpServ
     })),
     route('POST', '/api/rsvps/:id/sync', async ({ res, params }) =>
       sendJson(res, 200, { rsvp: await service.syncExternalHoldPayment(params.id!) })),
+    route('POST', '/api/rsvps/:id/sandbox-pay', async ({ req, res, url, params }) => {
+      requirePublicSandbox();
+      checkSandboxRateLimit();
+      const body = await readJsonBody(req, maxBodyBytes);
+      const rsvpSecret = readRsvpSecret(req, url, body);
+      if (!rsvpSecret) throw new TurnupError(401, 'UNAUTHORIZED', 'Valid rsvpSecret required');
+      sendJson(res, 200, await service.sandboxPayHold(params.id!, rsvpSecret));
+    }),
     route('POST', '/api/rsvps/:id/cancel', async ({ req, res, url, auth, params }) => {
       const force = service.verifyHostToken(service.getRsvpOwnerEventId(params.id!), auth.hostToken);
       const body = await readJsonBody(req, maxBodyBytes);

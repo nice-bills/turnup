@@ -40,6 +40,7 @@ export interface Health {
   fiberMode: 'live' | 'simulated';
   ckbMode: 'testnet' | 'devnet' | 'offline';
   demoMode: boolean;
+  publicSandbox?: boolean;
   clockOffsetMs: number;
   timestamp: number;
   lanOrigin?: string;
@@ -263,6 +264,16 @@ export function createApi(base = '', fetcher: Fetcher = (i, init) => fetch(i, in
         body: demo ? { payerNodeId: demo.payerNodeId } : {},
       }),
 
+    sandboxCloseDoors: (eventId: string, hostToken: string) =>
+      request<{ ok: boolean; offsetMs: number; now: number }>('POST', `/api/events/${enc(eventId)}/sandbox-close-doors`, {
+        auth: { hostToken },
+        body: {},
+      }),
+    sandboxFundSponsor: (eventId: string, hostToken: string) =>
+      request<SponsorFundingResult>('POST', `/api/events/${enc(eventId)}/sponsor/fund`, {
+        auth: { hostToken },
+        body: { sandboxPay: true },
+      }),
     rsvp: (id: string, body: RsvpBody, adminToken?: string | null) =>
       request<RsvpResult>('POST', `/api/events/${enc(id)}/rsvp`, {
         auth: { adminToken: body.autoPayFromNodeId ? adminToken : null },
@@ -271,6 +282,11 @@ export function createApi(base = '', fetcher: Fetcher = (i, init) => fetch(i, in
     getRsvp: (rsvpId: string, auth: Pick<Auth, 'hostToken' | 'rsvpSecret'>) =>
       request<{ rsvp: PublicRsvpRecord }>('GET', `/api/rsvps/${enc(rsvpId)}`, { auth }),
     syncRsvp: (rsvpId: string) => request<{ rsvp: PublicRsvpRecord }>('POST', `/api/rsvps/${enc(rsvpId)}/sync`),
+    sandboxPayRsvp: (rsvpId: string, rsvpSecret: string) =>
+      request<{ rsvp: PublicRsvpRecord }>('POST', `/api/rsvps/${enc(rsvpId)}/sandbox-pay`, {
+        auth: { rsvpSecret },
+        body: { rsvpSecret },
+      }),
     /** Attendee self-cancel. Deliberately never sends a host token. */
     cancelRsvp: (rsvpId: string, rsvpSecret: string) =>
       request<CancelRsvpResult>('POST', `/api/rsvps/${enc(rsvpId)}/cancel`, {

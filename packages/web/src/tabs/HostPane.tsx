@@ -687,6 +687,19 @@ function HostControls({
       'Clock moved past check-in. Doors are closed.',
     );
 
+  const closeDoorsNow = () => {
+    if (t.demoActive) return fastForward();
+    return run(
+      'clock',
+      async () => {
+        await api.sandboxCloseDoors(ev.id, hostToken);
+        await t.refreshHealth();
+        await t.refreshEvents();
+      },
+      'Doors closed.',
+    );
+  };
+
   const settle = () => run('settle', () => api.settle(ev.id, hostToken), undefined);
   const resume = () => run('resume', () => api.resumeSettle(ev.id, hostToken), 'Settlement resumed.');
   const cancelEvent = () => {
@@ -715,6 +728,8 @@ function HostControls({
       () => api.fundSponsor(ev.id, hostToken, t.adminToken ? { payerNodeId: 'host', adminToken: t.adminToken } : undefined),
       'Sponsor pool funded.',
     );
+  const fundSandbox = () =>
+    run('fund', () => api.sandboxFundSponsor(ev.id, hostToken), 'Sponsor pool funded.');
   const checkFunding = () =>
     run('fund', async () => {
       const r = await api.fundSponsor(ev.id, hostToken);
@@ -822,9 +837,9 @@ function HostControls({
               Replay payouts
             </button>
           ) : null}
-          {!settledish && !cutoffPassed && t.demoActive && ev.status !== 'settling' && (
-            <button className="btn ghost" onClick={() => void fastForward()} disabled={busy !== null} data-testid="fast-forward">
-              {busy === 'clock' ? 'Moving the clock' : 'Close doors now'}
+          {!settledish && !cutoffPassed && (t.demoActive || Boolean(t.health?.publicSandbox)) && ev.status !== 'settling' && (
+            <button className="btn ghost" onClick={() => void closeDoorsNow()} disabled={busy !== null} data-testid="fast-forward">
+              {busy === 'clock' ? 'Closing doors' : 'Close doors now'}
             </button>
           )}
           {!settledish && ev.status !== 'settling' && (
@@ -833,7 +848,7 @@ function HostControls({
             </button>
           )}
         </div>
-        {!cutoffPassed && !settledish && !t.demoActive && t.health?.demoMode && (
+        {!cutoffPassed && !settledish && !t.demoActive && t.health?.demoMode && !t.health?.publicSandbox && (
           <p className="meta small">Turn on demo controls below to close the doors early.</p>
         )}
       </div>
@@ -862,6 +877,11 @@ function HostControls({
                     {t.demoActive && (
                       <button className="btn small" onClick={() => void fundDemo()} disabled={busy !== null} data-testid="fund-sponsor">
                         {busy === 'fund' ? 'Funding' : 'Fund from demo wallet'}
+                      </button>
+                    )}
+                    {!t.demoActive && Boolean(t.health?.publicSandbox) && (
+                      <button className="btn small" onClick={() => void fundSandbox()} disabled={busy !== null} data-testid="fund-sponsor-sandbox">
+                        {busy === 'fund' ? 'Funding' : 'Fund from Testnet wallet'}
                       </button>
                     )}
                   </div>
