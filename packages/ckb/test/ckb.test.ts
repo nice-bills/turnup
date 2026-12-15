@@ -535,13 +535,13 @@ test('OfflineCkbClient exportState/importState preserves events and reputation m
   assert.equal(rep.noShowCount, 2);
   assert.notEqual(repUpdate.txHash, repCreate.txHash);
 
-  // Inspect helper decodes both cell kinds.
-  const inspectedEvent = restored.inspectCell(anchor.txHash);
-  assert.equal(inspectedEvent.kind, 'event');
-  assert.equal(inspectedEvent.event?.eventIdHash, sha256Hex(EVENT_ID));
-  const inspectedRep = restored.inspectCell(repUpdate.txHash);
-  assert.equal(inspectedRep.kind, 'reputation');
-  assert.equal(inspectedRep.reputation?.attendeePubkeyHash, sha256Hex(ATTENDEE_PUBKEY));
+  // Direct codec decoding verifies both anchored cell payloads.
+  const decodedEvent = decodeEventCellData(anchor.cellDataHex);
+  assert.equal(decodedEvent.kind, KIND_EVENT);
+  assert.equal(decodedEvent.eventIdHash, sha256Hex(EVENT_ID));
+  const decodedRep = decodeReputationCellData(repUpdate.cellDataHex);
+  assert.equal(decodedRep.kind, KIND_REPUTATION);
+  assert.equal(decodedRep.attendeePubkeyHash, sha256Hex(ATTENDEE_PUBKEY));
 });
 
 function decodeEventCellDataHexForTest(hex: string) {
@@ -574,6 +574,182 @@ test('createCkbClient picks offline mode when no key/config is present', () => {
     if (saved.pk2 !== undefined) process.env.CKB_TESTNET_PRIVATE_KEY = saved.pk2;
     if (saved.pk3 !== undefined) process.env.CKB_PRIVATE_KEY = saved.pk3;
     if (saved.pk4 !== undefined) process.env.TURNUP_DEPLOYER_PRIVATE_KEY = saved.pk4;
+  }
+});
+
+test('createCkbClient stays offline when only generic CKB_PRIVATE_KEY is set without explicit mode', async () => {
+  const saved = {
+    mode: process.env.TURNUP_CKB_MODE,
+    ckbMode: process.env.CKB_MODE,
+    pk1: process.env.TURNUP_CKB_PRIVATE_KEY,
+    pk2: process.env.CKB_TESTNET_PRIVATE_KEY,
+    pk3: process.env.CKB_PRIVATE_KEY,
+    pk4: process.env.TURNUP_DEPLOYER_PRIVATE_KEY,
+  };
+  const dummyKey = `0x${'11'.repeat(32)}` as Hex;
+  try {
+    delete process.env.TURNUP_CKB_MODE;
+    delete process.env.CKB_MODE;
+    delete process.env.TURNUP_CKB_PRIVATE_KEY;
+    delete process.env.TURNUP_DEPLOYER_PRIVATE_KEY;
+    process.env.CKB_PRIVATE_KEY = dummyKey;
+    process.env.CKB_TESTNET_PRIVATE_KEY = dummyKey;
+
+    const offlineClient = createCkbClient();
+    assert.equal(offlineClient.mode, 'offline');
+    assert.ok(offlineClient instanceof OfflineCkbClient);
+
+    // Explicit TURNUP_CKB_MODE=testnet allows falling back to generic CKB_PRIVATE_KEY.
+    process.env.TURNUP_CKB_MODE = 'testnet';
+    const liveClient = createCkbClient({ deploymentConfig: null, waitForConfirmationMs: 0 });
+    assert.equal(liveClient.mode, 'testnet');
+    assert.ok(liveClient instanceof LiveCkbClient);
+    await liveClient.dispose();
+  } finally {
+    delete process.env.TURNUP_CKB_MODE;
+    delete process.env.CKB_MODE;
+    delete process.env.TURNUP_CKB_PRIVATE_KEY;
+    delete process.env.CKB_TESTNET_PRIVATE_KEY;
+    delete process.env.CKB_PRIVATE_KEY;
+    delete process.env.TURNUP_DEPLOYER_PRIVATE_KEY;
+    if (saved.mode !== undefined) process.env.TURNUP_CKB_MODE = saved.mode;
+    if (saved.ckbMode !== undefined) process.env.CKB_MODE = saved.ckbMode;
+    if (saved.pk1 !== undefined) process.env.TURNUP_CKB_PRIVATE_KEY = saved.pk1;
+    if (saved.pk2 !== undefined) process.env.CKB_TESTNET_PRIVATE_KEY = saved.pk2;
+    if (saved.pk3 !== undefined) process.env.CKB_PRIVATE_KEY = saved.pk3;
+    if (saved.pk4 !== undefined) process.env.TURNUP_DEPLOYER_PRIVATE_KEY = saved.pk4;
+  }
+});
+
+test('LiveCkbClient.getStatus sanitizes rpcUrl credentials, path tokens, and query params', async () => {
+  const client = new LiveCkbClient({
+    rpcUrl: 'https://user:supersecret@rpc.example.com:8443/v2/api-token-123?key=leakme',
+    deploymentConfig: null,
+    waitForConfirmationMs: 0,
+  });
+  try {
+    (client as unknown as { client: { getTip: () => Promise<bigint> } }).client.getTip = async () => 123n;
+    const status = await client.getStatus();
+    assert.equal(status.rpcUrl, 'https://rpc.example.com:8443');
+    assert.equal(status.tipBlockNumber, '0x7b');
+  } finally {
+    await client.dispose();
+  }
+});
+
+test('LiveCkbClient recovers via getCellLive + findCellsByType and serializes concurrent reputation updates', async () => {
+  const dummyKey = `0x${'22'.repeat(32)}` as Hex;
+  const deploymentConfig = {
+    network: 'testnet',
+    codeHash: `0x${'33'.repeat(32)}` as Hex,
+    hashType: 'data2' as const,
+    depOutPoint: { txHash: `0x${'44'.repeat(32)}` as Hex, index: 0 },
+  };
+  const client = new LiveCkbClient({
+    privateKey: dummyKey,
+    deploymentConfig,
+    waitForConfirmationMs: 0,
+  });
+
+  try {
+    // 1. finalizeEventProof crash recovery: previousTxHash spent (getCellLive -> undefined),
+    //    findCellsByType returns live STATUS_SETTLED cell with matching attendanceMerkleRoot.
+    const settledTxHash = `0x${'55'.repeat(32)}` as Hex;
+    const settledBytes = encodeEventCellData({
+      ...sampleEventInput(),
+      status: STATUS_SETTLED,
+      attendanceMerkleRoot: MERKLE_ROOT,
+      checkedInCount: 1,
+      noShowCount: 0,
+    });
+    const settledHex = bytesToHex(settledBytes);
+
+    const internal = client as unknown as {
+      client: {
+        getCellLive: (outPoint: unknown, withData?: boolean, includeTxPool?: boolean) => Promise<unknown>;
+        findCellsByType: (script: unknown) => AsyncGenerator<{ outPoint: { txHash: Hex; index: number }; outputData: Hex }>;
+      };
+      submitCellTransactionSerial: (params: {
+        cellDataHex: Hex;
+        typeArgsHex?: Hex;
+        previousOutPoint?: { txHash: Hex; index: number } | null;
+      }) => Promise<{ txHash: Hex; blockNumber?: string }>;
+    };
+
+    let getCellLiveCalled = false;
+    internal.client.getCellLive = async (_outPoint, withData, includeTxPool) => {
+      getCellLiveCalled = true;
+      assert.equal(withData, true);
+      assert.equal(includeTxPool, true);
+      return undefined;
+    };
+    internal.client.findCellsByType = async function* () {
+      yield { outPoint: { txHash: settledTxHash, index: 0 }, outputData: settledHex };
+    };
+
+    const recovered = await client.finalizeEventProof({
+      eventId: EVENT_ID,
+      previousTxHash: `0x${'66'.repeat(32)}` as Hex,
+      attendanceMerkleRoot: MERKLE_ROOT,
+      checkedInCount: 1,
+      noShowCount: 0,
+      totalDistributedShannons: '10000000000',
+    });
+    assert.equal(getCellLiveCalled, true);
+    assert.equal(recovered.txHash, settledTxHash);
+    assert.equal(recovered.cellDataHex, settledHex);
+
+    // 2. updateReputation crash recovery + concurrency serialization:
+    //    spent previousTxHash -> getCellLive undefined -> findCellsByType finds live txA,
+    //    then two concurrent updates serialize so update2 consumes update1's txHash!
+    const liveRepTxHash = `0x${'77'.repeat(32)}` as Hex;
+    const liveRepHex = bytesToHex(
+      encodeReputationCellData({
+        reliabilityScoreBps: 10000,
+        attendeePubkeyHash: sha256Hex(ATTENDEE_PUBKEY),
+        attendedCount: 1,
+        noShowCount: 0,
+        lastEventIdHash: sha256Hex('evt_prev'),
+      }),
+    );
+    internal.client.findCellsByType = async function* () {
+      yield { outPoint: { txHash: liveRepTxHash, index: 0 }, outputData: liveRepHex };
+    };
+
+    const seenPreviousOutPoints: Array<Hex | null> = [];
+    let submitCount = 0;
+    internal.submitCellTransactionSerial = async (params) => {
+      seenPreviousOutPoints.push(params.previousOutPoint?.txHash ?? null);
+      submitCount += 1;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const txHash = `0x${(submitCount === 1 ? '88' : '99').repeat(32)}` as Hex;
+      return { txHash };
+    };
+
+    const [rep1, rep2] = await Promise.all([
+      client.updateReputation({
+        attendeePubkey: ATTENDEE_PUBKEY,
+        attendedCount: 2,
+        noShowCount: 0,
+        reliabilityScore: 100,
+        lastEventId: 'evt_concurrent_1',
+        previousTxHash: `0x${'aa'.repeat(32)}` as Hex,
+      }),
+      client.updateReputation({
+        attendeePubkey: ATTENDEE_PUBKEY,
+        attendedCount: 3,
+        noShowCount: 0,
+        reliabilityScore: 100,
+        lastEventId: 'evt_concurrent_2',
+        previousTxHash: `0x${'aa'.repeat(32)}` as Hex,
+      }),
+    ]);
+
+    assert.equal(rep1.txHash, `0x${'88'.repeat(32)}`);
+    assert.equal(rep2.txHash, `0x${'99'.repeat(32)}`);
+    assert.deepEqual(seenPreviousOutPoints, [liveRepTxHash, rep1.txHash]);
+  } finally {
+    await client.dispose();
   }
 });
 

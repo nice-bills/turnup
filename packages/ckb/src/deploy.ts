@@ -11,6 +11,8 @@ import {
   DEFAULT_TESTNET_RPC_URL,
   TESTNET_FALLBACK_RPC_URL,
   explorerTxUrl,
+  moduleDir,
+  resolvePrivateKey,
   resolveRegistryBinaryPath,
 } from './client.js';
 import type { CkbDeploymentConfig } from './client.js';
@@ -21,10 +23,6 @@ export interface DeployRegistryOptions {
   binaryPath?: string;
   outputPath?: string;
   waitForConfirmationMs?: number;
-}
-
-function moduleDir(): string {
-  return dirname(fileURLToPath(import.meta.url));
 }
 
 function findCkbPackageRoot(): string {
@@ -46,25 +44,15 @@ function findCkbPackageRoot(): string {
   return resolve(moduleDir(), '../..');
 }
 
-function requirePrivateKey(explicit?: Hex): Hex {
-  const key =
-    explicit ??
-    process.env.TURNUP_CKB_PRIVATE_KEY ??
-    process.env.CKB_TESTNET_PRIVATE_KEY ??
-    process.env.CKB_PRIVATE_KEY ??
-    process.env.TURNUP_DEPLOYER_PRIVATE_KEY;
-  if (!key || !/^0x[0-9a-fA-F]{64}$/.test(key.trim())) {
+export async function deployRegistryContract(
+  options: DeployRegistryOptions = {},
+): Promise<CkbDeploymentConfig> {
+  const privateKey = resolvePrivateKey(options.privateKey, { includeGenericEnv: true });
+  if (!privateKey) {
     throw new Error(
       'A 0x-prefixed 32-byte private key is required. Set TURNUP_CKB_PRIVATE_KEY or pass privateKey.',
     );
   }
-  return key.trim().toLowerCase() as Hex;
-}
-
-export async function deployRegistryContract(
-  options: DeployRegistryOptions = {},
-): Promise<CkbDeploymentConfig> {
-  const privateKey = requirePrivateKey(options.privateKey);
   const rpcUrl =
     options.rpcUrl ?? process.env.TURNUP_CKB_RPC_URL ?? DEFAULT_TESTNET_RPC_URL;
   const binaryPath =

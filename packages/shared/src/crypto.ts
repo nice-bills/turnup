@@ -60,11 +60,39 @@ export function verifyPreimage(paymentPreimage: Hex, paymentHash: Hex): boolean 
   return sha256Hex(paymentPreimage).toLowerCase() === paymentHash.toLowerCase();
 }
 
-export function timingSafeHexEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a.toLowerCase(), 'utf8');
-  const bufB = Buffer.from(b.toLowerCase(), 'utf8');
+export function normalizeHex(value: string): Hex {
+  const trimmed = value.trim();
+  const body =
+    trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
+  return `0x${body.toLowerCase()}`;
+}
+
+export function parseHexUint(value: string | number | bigint | null | undefined): bigint {
+  if (value === null || value === undefined) return 0n;
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return BigInt(Math.trunc(value));
+  const trimmed = value.trim();
+  if (trimmed === '') return 0n;
+  if (trimmed.startsWith('0x') || trimmed.startsWith('0X')) {
+    return BigInt(`0x${trimmed.slice(2)}`);
+  }
+  return BigInt(trimmed);
+}
+
+export function timingSafeStringEqual(
+  a: string | null | undefined,
+  b: string | null | undefined,
+  caseInsensitive = false,
+): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(caseInsensitive ? a.toLowerCase() : a, 'utf8');
+  const bufB = Buffer.from(caseInsensitive ? b.toLowerCase() : b, 'utf8');
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
+}
+
+export function timingSafeHexEqual(a: string, b: string): boolean {
+  return timingSafeStringEqual(a, b, true);
 }
 
 export interface RotatingQrPayload {
@@ -90,7 +118,7 @@ export function generateRotatingQr(
   return { eventId, windowIndex, token, validFrom, validUntil, encoded };
 }
 
-export function computeQrHmac(eventId: string, qrSecret: string, windowIndex: number): string {
+function computeQrHmac(eventId: string, qrSecret: string, windowIndex: number): string {
   return createHmac('sha256', qrSecret)
     .update(`${eventId}:${windowIndex}`)
     .digest('hex')
@@ -302,8 +330,4 @@ export function toHexUint(value: bigint | number): Hex {
   const n = typeof value === 'bigint' ? value : BigInt(value);
   if (n < 0n) throw new RangeError(`Hex uint cannot be negative: ${n}`);
   return `0x${n.toString(16)}`;
-}
-
-export function fromHexUint(hex: string): bigint {
-  return BigInt(hex);
 }

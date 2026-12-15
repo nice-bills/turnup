@@ -9,6 +9,8 @@ import { TurnupService } from './engine.js';
 import { createTurnupHttpServer } from './server.js';
 import type { HttpServerOptions } from './server.js';
 
+const DEFAULT_AUTO_SETTLE_GRACE_MS = 30 * 60 * 1000;
+
 export interface CreateTurnupRuntimeOptions {
   dbPath?: string;
   fiberConfigPath?: string;
@@ -18,6 +20,8 @@ export interface CreateTurnupRuntimeOptions {
   fiber?: FiberEngine;
   ckb?: CkbClient;
   holdSweepIntervalMs?: number;
+  /** Auto-settle open events this many ms past checkinCutoffAt (0 disables). Defaults to 30 minutes. */
+  autoSettleGraceMs?: number;
 }
 
 export interface TurnupRuntime {
@@ -42,18 +46,46 @@ export function createTurnupRuntime(
       : createFiberEngine(
           options.fiberConfigPath ?? process.env.TURNUP_FIBER_CONFIG,
         ));
+
+  const storedFiberMode = db.getRuntimeState('fiber_mode');
+  const hasEvents = db.listEvents().length > 0;
+  if (hasEvents && storedFiberMode && storedFiberMode !== fiber.mode) {
+    db.close();
+    throw new Error(
+      `Database (${dbPath}) already contains events created in "${storedFiberMode}" Fiber mode; refusing to start in "${fiber.mode}" mode`,
+    );
+  }
+  if (!hasEvents || !storedFiberMode) {
+    db.setRuntimeState('fiber_mode', fiber.mode);
+  }
+
   const ckb = options.ckb ?? createCkbClient(options.ckbOptions);
   const service = new TurnupService({ db, fiber, ckb });
   service.restoreEngines();
   const server = createTurnupHttpServer(service, options.httpOptions);
 
   const sweepIntervalMs = options.holdSweepIntervalMs ?? 250;
+  const autoSettleGraceMs = options.autoSettleGraceMs ?? DEFAULT_AUTO_SETTLE_GRACE_MS;
   let sweepRunning = false;
   const sweepTimer = setInterval(() => {
     if (sweepRunning) return;
     sweepRunning = true;
-    void service
-      .sweepExpiredHolds()
+    void (async () => {
+      await service.sweepExpiredHolds();
+      if (autoSettleGraceMs > 0) {
+        const now = service.currentNow();
+        for (const ev of db.listEvents()) {
+          if (
+            (ev.status === 'open' || ev.status === 'checkin_open') &&
+            now >= ev.checkinCutoffAt + autoSettleGraceMs
+          ) {
+            await service.closeAndSettleEvent(ev.id).catch(() => {
+              // Auto-settlement errors will be retried on a future sweep or via host resume.
+            });
+          }
+        }
+      }
+    })()
       .catch(() => {
         // Sweeper failures must not crash the runtime loop.
       })

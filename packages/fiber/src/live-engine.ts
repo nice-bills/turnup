@@ -2,8 +2,10 @@ import { readFileSync } from 'node:fs';
 import {
   MAX_HOLD_TLC_DELTA_MS,
   MIN_HOLD_TLC_DELTA_MS,
-  SETTLE_TLC_BUFFER_MS,
+  computeHoldFinalExpiryDeltaMs,
   generateHoldSecret,
+  normalizeHex,
+  parseHexUint,
   toHexUint,
   type DemoParticipant,
   type FiberCurrency,
@@ -20,12 +22,13 @@ import {
   FiberRpcClient,
   FiberRpcError,
   type NewInvoiceRpcParams,
+  type RpcPaymentResult,
   type SendPaymentRpcParams,
 } from './rpc.js';
 
-export const MIN_FINAL_EXPIRY_DELTA_MS = MIN_HOLD_TLC_DELTA_MS; // 16 hours
-export const MAX_FINAL_EXPIRY_DELTA_MS = MAX_HOLD_TLC_DELTA_MS; // 14 days
-export const DEFAULT_FINAL_EXPIRY_DELTA_MS = MIN_FINAL_EXPIRY_DELTA_MS;
+export { computeHoldFinalExpiryDeltaMs };
+
+export const DEFAULT_FINAL_EXPIRY_DELTA_MS = MIN_HOLD_TLC_DELTA_MS;
 /** 10 minute payment window by default for Hold Invoices. */
 export const DEFAULT_HOLD_EXPIRY_SECONDS = 600;
 /** Default expiry for standard invoices (e.g. sponsor pool funding): 10 minutes. */
@@ -67,113 +70,55 @@ export interface LiveFiberEngineOptions {
   paymentPollTimeoutMs?: number;
 }
 
-export function normalizeHex(value: string): Hex {
-  const trimmed = value.trim();
-  const body =
-    trimmed.startsWith('0x') || trimmed.startsWith('0X')
-      ? trimmed.slice(2)
-      : trimmed;
-  return `0x${body.toLowerCase()}`;
+export function parsePositiveAmount(value: string, label: string): bigint {
+  const amount = BigInt(value);
+  if (amount <= 0n) {
+    throw new RangeError(`${label} must be positive, got ${value}`);
+  }
+  return amount;
 }
 
-export function normalizePubkey(value: string): Hex {
-  return normalizeHex(value);
-}
-
-export function parseHexUint(value: string | number | bigint | null | undefined): bigint {
-  if (value === null || value === undefined) return 0n;
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number') return BigInt(Math.trunc(value));
-  const trimmed = value.trim();
-  if (trimmed === '') return 0n;
-  if (trimmed.startsWith('0x') || trimmed.startsWith('0X')) {
-    return BigInt(`0x${trimmed.slice(2)}`);
-  }
-  return BigInt(trimmed);
-}
-
-export function validateFinalExpiryDeltaMs(value: number): number {
-  if (!Number.isInteger(value)) {
-    throw new RangeError(`finalExpiryDeltaMs must be an integer, got ${value}`);
-  }
-  if (value < MIN_FINAL_EXPIRY_DELTA_MS || value > MAX_FINAL_EXPIRY_DELTA_MS) {
-    throw new RangeError(
-      `finalExpiryDeltaMs must be between ${MIN_FINAL_EXPIRY_DELTA_MS} and ${MAX_FINAL_EXPIRY_DELTA_MS}ms, got ${value}`,
-    );
-  }
-  return value;
-}
-
-/**
- * Compute the `final_expiry_delta` for a Hold Invoice locked until the event's
- * check-in cutoff plus the settlement buffer (so the TLC stays valid long
- * enough to settle no-shows after cutoff).
- *
- * - Rejects cutoffs more than 14 days away (fnn's max delta).
- * - Clamps the lower bound to fnn's 16-hour minimum.
- */
-export function computeHoldFinalExpiryDeltaMs(
-  checkinCutoffAt: number,
-  nowMs: number = Date.now(),
-): number {
-  if (!Number.isFinite(checkinCutoffAt)) {
-    throw new RangeError(`checkinCutoffAt must be a finite timestamp, got ${checkinCutoffAt}`);
-  }
-  if (!Number.isFinite(nowMs)) {
-    throw new RangeError(`nowMs must be a finite timestamp, got ${nowMs}`);
-  }
-  const rawDelta = Math.trunc(checkinCutoffAt + SETTLE_TLC_BUFFER_MS - nowMs);
-  if (rawDelta > MAX_HOLD_TLC_DELTA_MS) {
-    throw new RangeError(
-      'Event cutoff is more than 14 days away; open Hold Invoice within 14 days of cutoff',
-    );
-  }
-  if (rawDelta < MIN_HOLD_TLC_DELTA_MS) {
-    return MIN_HOLD_TLC_DELTA_MS;
-  }
-  return rawDelta;
-}
-
-function validateExpirySeconds(value: number): number {
+export function validateExpirySeconds(value: number): number {
   if (!Number.isInteger(value) || value <= 0) {
     throw new RangeError(`expirySeconds must be a positive integer, got ${value}`);
   }
   return value;
 }
 
-function deriveCurrency(network: ClusterNetwork): FiberCurrency {
-  switch (network) {
-    case 'mainnet':
-      return 'Fibb';
-    case 'testnet':
-      return 'Fibt';
-    default:
-      return 'Fibd';
+export function validateFinalExpiryDeltaMs(value: number): number {
+  if (!Number.isInteger(value)) {
+    throw new RangeError(`finalExpiryDeltaMs must be an integer, got ${value}`);
   }
+  if (value < MIN_HOLD_TLC_DELTA_MS || value > MAX_HOLD_TLC_DELTA_MS) {
+    throw new RangeError(
+      `finalExpiryDeltaMs must be between ${MIN_HOLD_TLC_DELTA_MS} and ${MAX_HOLD_TLC_DELTA_MS}ms, got ${value}`,
+    );
+  }
+  return value;
+}
+
+function deriveCurrency(network: ClusterNetwork): FiberCurrency {
+  if (network === 'mainnet') return 'Fibb';
+  return network === 'testnet' ? 'Fibt' : 'Fibd';
 }
 
 function normalizeNetwork(value: unknown): ClusterNetwork {
-  if (value === 'mainnet' || value === 'testnet' || value === 'devnet') {
-    return value;
-  }
-  return 'testnet';
+  return value === 'mainnet' || value === 'testnet' || value === 'devnet'
+    ? value
+    : 'testnet';
 }
 
 function normalizeCurrency(value: unknown, network: ClusterNetwork): FiberCurrency {
-  if (value === 'Fibb' || value === 'Fibt' || value === 'Fibd') {
-    return value;
-  }
-  return deriveCurrency(network);
+  return value === 'Fibb' || value === 'Fibt' || value === 'Fibd'
+    ? value
+    : deriveCurrency(network);
 }
 
 function inferRole(id: string, role: unknown): ClusterNodeRole {
-  if (role === 'hub' || role === 'host' || role === 'attendee') {
-    return role;
-  }
+  if (role === 'hub' || role === 'host' || role === 'attendee') return role;
   const lower = id.toLowerCase();
   if (lower === 'hub') return 'hub';
-  if (lower === 'host') return 'host';
-  return 'attendee';
+  return lower === 'host' ? 'host' : 'attendee';
 }
 
 function normalizePaymentStatus(status: string): FiberPaymentStatus {
@@ -201,6 +146,42 @@ function normalizeInvoiceStatus(status: string): FiberInvoiceStatus {
   }
 }
 
+function toPaymentResult(
+  raw: RpcPaymentResult,
+  startedAt?: number,
+  fallbackHash?: Hex,
+): FiberPaymentResult {
+  const result: FiberPaymentResult = {
+    paymentHash: raw.payment_hash
+      ? normalizeHex(raw.payment_hash)
+      : (fallbackHash ?? ('0x' as Hex)),
+    paymentPreimage: raw.payment_preimage
+      ? normalizeHex(raw.payment_preimage)
+      : null,
+    status: normalizePaymentStatus(raw.status),
+    feeShannons: parseHexUint(raw.fee ?? '0x0').toString(),
+    latencyMs: startedAt === undefined ? 0 : Math.max(0, Date.now() - startedAt),
+  };
+  if (raw.failed_error) {
+    result.failedError = raw.failed_error;
+  }
+  return result;
+}
+
+function disconnectedSnapshot(node: FiberClusterNode): NodeBalanceSnapshot {
+  return {
+    nodeId: node.id,
+    name: node.name,
+    role: node.role,
+    pubkey: node.pubkey,
+    localBalanceShannons: '0',
+    remoteBalanceShannons: '0',
+    pendingHoldShannons: '0',
+    channelCount: 0,
+    connected: false,
+  };
+}
+
 /**
  * Encode custom records for fnn's `PaymentCustomRecords`:
  * hex u32 keys -> `0x`-prefixed hex bytes of the UTF-8 string value.
@@ -212,22 +193,15 @@ export function encodeCustomRecords(
   if (!records) return undefined;
   const encoded: Record<string, string> = {};
   for (const [rawKey, rawValue] of Object.entries(records)) {
-    let keyHex: string;
-    if (/^0x[0-9a-fA-F]+$/.test(rawKey)) {
-      keyHex = `0x${BigInt(rawKey).toString(16)}`;
-    } else if (/^\d+$/.test(rawKey)) {
-      keyHex = `0x${BigInt(rawKey).toString(16)}`;
-    } else {
+    if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(rawKey)) {
       throw new Error(
         `customRecords key must be a hex u32 (e.g. "0x1") or integer, got "${rawKey}"`,
       );
     }
-
-    const valueHex =
-      /^0x([0-9a-fA-F]{2})*$/.test(rawValue)
-        ? `0x${rawValue.slice(2).toLowerCase()}`
-        : `0x${Buffer.from(rawValue, 'utf8').toString('hex')}`;
-    encoded[keyHex] = valueHex;
+    const keyHex = `0x${BigInt(rawKey).toString(16)}`;
+    encoded[keyHex] = /^0x([0-9a-fA-F]{2})*$/.test(rawValue)
+      ? `0x${rawValue.slice(2).toLowerCase()}`
+      : `0x${Buffer.from(rawValue, 'utf8').toString('hex')}`;
   }
   return encoded;
 }
@@ -236,68 +210,32 @@ function normalizeClusterConfig(
   parsed: unknown,
   sourceLabel: string,
 ): FiberClusterConfig {
-  let rawNodes: unknown[];
-  let rawObject: Record<string, unknown> = {};
-  if (Array.isArray(parsed)) {
-    rawNodes = parsed;
-  } else if (parsed && typeof parsed === 'object') {
-    rawObject = parsed as Record<string, unknown>;
-    const candidate = rawObject.nodes ?? rawObject.participants;
-    if (Array.isArray(candidate)) {
-      rawNodes = candidate;
-    } else if (candidate && typeof candidate === 'object') {
-      rawNodes = Object.entries(candidate as Record<string, unknown>).map(
-        ([id, value]) => {
-          if (value && typeof value === 'object') {
-            return { id, ...(value as Record<string, unknown>) };
-          }
-          return { id, rpcUrl: value };
-        },
-      );
-    } else {
-      throw new Error(
-        `Fiber cluster config ${sourceLabel} must contain a "nodes" array`,
-      );
-    }
-  } else {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Fiber cluster config ${sourceLabel} must be a JSON object`);
+  }
+  const rawObject = parsed as Record<string, unknown>;
+  if (!Array.isArray(rawObject.nodes) || rawObject.nodes.length === 0) {
     throw new Error(
-      `Fiber cluster config ${sourceLabel} must be a JSON object or array`,
+      `Fiber cluster config ${sourceLabel} must contain a non-empty "nodes" array`,
     );
   }
 
-  if (rawNodes.length === 0) {
-    throw new Error(`Fiber cluster config ${sourceLabel} has no nodes`);
-  }
-
-  const network = normalizeNetwork(rawObject.network ?? rawObject.chain);
+  const network = normalizeNetwork(rawObject.network);
   const currency = normalizeCurrency(rawObject.currency, network);
 
-  const nodes: FiberClusterNode[] = rawNodes.map((item, index) => {
+  const nodes: FiberClusterNode[] = rawObject.nodes.map((item, index) => {
     if (!item || typeof item !== 'object') {
-      throw new Error(
-        `Invalid node entry at index ${index} in ${sourceLabel}`,
-      );
+      throw new Error(`Invalid node entry at index ${index} in ${sourceLabel}`);
     }
     const raw = item as Record<string, unknown>;
-    const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : '';
+    const id = typeof raw.id === 'string' ? raw.id.trim() : '';
     if (!id) {
-      throw new Error(
-        `Node entry at index ${index} in ${sourceLabel} is missing "id"`,
-      );
+      throw new Error(`Node entry at index ${index} in ${sourceLabel} is missing "id"`);
     }
-    const rpcUrl =
-      typeof raw.rpcUrl === 'string' && raw.rpcUrl.trim()
-        ? raw.rpcUrl.trim()
-        : typeof raw.rpc_url === 'string' && raw.rpc_url.trim()
-          ? raw.rpc_url.trim()
-          : '';
+    const rpcUrl = typeof raw.rpcUrl === 'string' ? raw.rpcUrl.trim() : '';
     if (!rpcUrl) {
       throw new Error(`Node "${id}" in ${sourceLabel} is missing "rpcUrl"`);
     }
-    const pubkey =
-      typeof raw.pubkey === 'string' && raw.pubkey.trim()
-        ? normalizePubkey(raw.pubkey)
-        : ('0x' as Hex);
     const node: FiberClusterNode = {
       id,
       name:
@@ -306,13 +244,11 @@ function normalizeClusterConfig(
           : id.charAt(0).toUpperCase() + id.slice(1),
       role: inferRole(id, raw.role),
       rpcUrl,
-      pubkey,
-      ckbAddress:
-        typeof raw.ckbAddress === 'string'
-          ? raw.ckbAddress
-          : typeof raw.ckb_address === 'string'
-            ? raw.ckb_address
-            : '',
+      pubkey:
+        typeof raw.pubkey === 'string' && raw.pubkey.trim()
+          ? normalizeHex(raw.pubkey)
+          : ('0x' as Hex),
+      ckbAddress: typeof raw.ckbAddress === 'string' ? raw.ckbAddress : '',
     };
     if (typeof raw.baseDir === 'string') node.baseDir = raw.baseDir;
     if (typeof raw.rpcPort === 'number') node.rpcPort = raw.rpcPort;
@@ -320,11 +256,7 @@ function normalizeClusterConfig(
     return node;
   });
 
-  const config: FiberClusterConfig = {
-    network,
-    currency,
-    nodes,
-  };
+  const config: FiberClusterConfig = { network, currency, nodes };
   if (typeof rawObject.ckbRpcUrl === 'string') config.ckbRpcUrl = rawObject.ckbRpcUrl;
   if (typeof rawObject.generatedAt === 'string') config.generatedAt = rawObject.generatedAt;
   return config;
@@ -332,7 +264,7 @@ function normalizeClusterConfig(
 
 /**
  * Load and validate a cluster config written by `scripts/setup-channels.mjs`
- * (or by tests / local tooling) into the structure used by LiveFiberEngine.
+ * into the structure used by LiveFiberEngine.
  */
 export function loadClusterConfig(path: string): FiberClusterConfig {
   const rawText = readFileSync(path, 'utf8');
@@ -376,9 +308,6 @@ export class LiveFiberEngine implements FiberEngine {
       typeof configOrPath === 'string'
         ? loadClusterConfig(configOrPath)
         : normalizeClusterConfig(configOrPath, '<config>');
-    if (!config.nodes || config.nodes.length === 0) {
-      throw new Error('LiveFiberEngine requires at least one cluster node');
-    }
     this.config = config;
     this.currency = config.currency ?? deriveCurrency(config.network);
     this.pollIntervalMs = options.pollIntervalMs ?? 100;
@@ -406,9 +335,7 @@ export class LiveFiberEngine implements FiberEngine {
   }
 
   private get hubClient(): FiberRpcClient {
-    const client = this.clients.get(this.hubNode.id);
-    if (!client) throw new Error('Hub RPC client not initialized');
-    return client;
+    return this.clientFor(this.hubNode.id);
   }
 
   private clientFor(nodeId: string): FiberRpcClient {
@@ -425,12 +352,7 @@ export class LiveFiberEngine implements FiberEngine {
     expirySeconds?: number;
     finalExpiryDeltaMs?: number;
   }): Promise<HoldInvoiceResult> {
-    const amount = BigInt(params.amountShannons);
-    if (amount <= 0n) {
-      throw new RangeError(
-        `Hold invoice amount must be positive, got ${params.amountShannons}`,
-      );
-    }
+    const amount = parsePositiveAmount(params.amountShannons, 'Hold invoice amount');
     const expirySeconds = validateExpirySeconds(
       params.expirySeconds ?? DEFAULT_HOLD_EXPIRY_SECONDS,
     );
@@ -472,12 +394,7 @@ export class LiveFiberEngine implements FiberEngine {
     description: string;
     expirySeconds?: number;
   }): Promise<StandardInvoiceResult> {
-    const amount = BigInt(params.amountShannons);
-    if (amount <= 0n) {
-      throw new RangeError(
-        `Standard invoice amount must be positive, got ${params.amountShannons}`,
-      );
-    }
+    const amount = parsePositiveAmount(params.amountShannons, 'Standard invoice amount');
     const expirySeconds = validateExpirySeconds(
       params.expirySeconds ?? DEFAULT_STANDARD_EXPIRY_SECONDS,
     );
@@ -485,14 +402,12 @@ export class LiveFiberEngine implements FiberEngine {
 
     // Standard invoice: omit BOTH payment_hash and payment_preimage so fnn
     // generates the preimage and auto-settles the invoice when paid.
-    const newInvoiceParams: NewInvoiceRpcParams = {
+    const result = await this.hubClient.newInvoice({
       currency: this.currency,
       amount: toHexUint(amount),
       description: params.description,
       expiry: toHexUint(expirySeconds),
-    };
-
-    const result = await this.hubClient.newInvoice(newInvoiceParams);
+    });
     if (!result || typeof result.invoice_address !== 'string') {
       throw new Error('fnn new_invoice returned no invoice_address');
     }
@@ -510,15 +425,18 @@ export class LiveFiberEngine implements FiberEngine {
     };
   }
 
-  async payHoldInvoiceFromNode(params: {
-    payerNodeId: string;
-    invoiceAddress: string;
-    paymentHash: Hex;
-  }): Promise<{ status: FiberInvoiceStatus; paymentStatus: FiberPaymentStatus }> {
+  private async payInvoiceFromNode(
+    params: {
+      payerNodeId: string;
+      invoiceAddress: string;
+      paymentHash: Hex;
+    },
+    opts: { timeoutSeconds: number; acceptReceived: boolean },
+  ): Promise<{ status: FiberInvoiceStatus; paymentStatus: FiberPaymentStatus }> {
     const payerClient = this.clientFor(params.payerNodeId);
     const sendResult = await payerClient.sendPayment({
       invoice: params.invoiceAddress,
-      timeout: toHexUint(HOLD_PAYMENT_TIMEOUT_SECONDS),
+      timeout: toHexUint(opts.timeoutSeconds),
     });
 
     const rawPaymentStatus =
@@ -532,7 +450,7 @@ export class LiveFiberEngine implements FiberEngine {
           (await this.hubClient.getInvoice(params.paymentHash)).status,
         );
       } catch {
-        // Keep the best-effort Open status if the invoice lookup also fails.
+        // Keep best-effort Open status if invoice lookup also fails.
       }
       return { status: invoiceStatus, paymentStatus: 'Failed' };
     }
@@ -544,7 +462,7 @@ export class LiveFiberEngine implements FiberEngine {
     for (;;) {
       const invoice = await this.hubClient.getInvoice(params.paymentHash);
       const status = normalizeInvoiceStatus(invoice.status);
-      if (status === 'Received') {
+      if (opts.acceptReceived && status === 'Received') {
         return { status, paymentStatus };
       }
       if (status === 'Paid') {
@@ -553,59 +471,47 @@ export class LiveFiberEngine implements FiberEngine {
       if (status === 'Cancelled' || status === 'Expired') {
         return { status, paymentStatus: 'Failed' };
       }
+
+      try {
+        const payment = await payerClient.getPayment(params.paymentHash);
+        if (payment && normalizePaymentStatus(payment.status) === 'Failed') {
+          return { status, paymentStatus: 'Failed' };
+        }
+      } catch (err) {
+        if (!(err instanceof FiberRpcError)) throw err;
+      }
+
       if (Date.now() >= deadline) {
+        const label = opts.acceptReceived ? 'Hold Invoice' : 'standard invoice';
+        const target = opts.acceptReceived ? 'Received' : 'Paid';
         throw new Error(
-          `Timed out waiting for Hold Invoice ${params.paymentHash} to be Received (last status: ${status})`,
+          `Timed out waiting for ${label} ${params.paymentHash} to be ${target} (last status: ${status})`,
         );
       }
       await sleep(this.pollIntervalMs);
     }
   }
 
-  async payStandardInvoiceFromNode(params: {
+  payHoldInvoiceFromNode(params: {
     payerNodeId: string;
     invoiceAddress: string;
     paymentHash: Hex;
   }): Promise<{ status: FiberInvoiceStatus; paymentStatus: FiberPaymentStatus }> {
-    const payerClient = this.clientFor(params.payerNodeId);
-    const sendResult = await payerClient.sendPayment({
-      invoice: params.invoiceAddress,
-      timeout: toHexUint(PAYOUT_PAYMENT_TIMEOUT_SECONDS),
+    return this.payInvoiceFromNode(params, {
+      timeoutSeconds: HOLD_PAYMENT_TIMEOUT_SECONDS,
+      acceptReceived: true,
     });
+  }
 
-    const rawPaymentStatus =
-      typeof sendResult.status === 'string'
-        ? normalizePaymentStatus(sendResult.status)
-        : 'Inflight';
-    if (rawPaymentStatus === 'Failed') {
-      let invoiceStatus: FiberInvoiceStatus = 'Open';
-      try {
-        invoiceStatus = normalizeInvoiceStatus(
-          (await this.hubClient.getInvoice(params.paymentHash)).status,
-        );
-      } catch {
-        // Keep best-effort Open status if the invoice lookup also fails.
-      }
-      return { status: invoiceStatus, paymentStatus: 'Failed' };
-    }
-
-    const deadline = Date.now() + this.holdPollTimeoutMs;
-    for (;;) {
-      const invoice = await this.hubClient.getInvoice(params.paymentHash);
-      const status = normalizeInvoiceStatus(invoice.status);
-      if (status === 'Paid') {
-        return { status, paymentStatus: 'Success' };
-      }
-      if (status === 'Cancelled' || status === 'Expired') {
-        return { status, paymentStatus: 'Failed' };
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(
-          `Timed out waiting for standard invoice ${params.paymentHash} to be Paid (last status: ${status})`,
-        );
-      }
-      await sleep(this.pollIntervalMs);
-    }
+  payStandardInvoiceFromNode(params: {
+    payerNodeId: string;
+    invoiceAddress: string;
+    paymentHash: Hex;
+  }): Promise<{ status: FiberInvoiceStatus; paymentStatus: FiberPaymentStatus }> {
+    return this.payInvoiceFromNode(params, {
+      timeoutSeconds: PAYOUT_PAYMENT_TIMEOUT_SECONDS,
+      acceptReceived: false,
+    });
   }
 
   async getInvoiceStatus(paymentHash: Hex): Promise<FiberInvoiceStatus> {
@@ -614,31 +520,17 @@ export class LiveFiberEngine implements FiberEngine {
   }
 
   async getPaymentStatus(paymentHash: Hex): Promise<FiberPaymentResult | null> {
-    let payment;
+    let payment: RpcPaymentResult;
     try {
       payment = await this.hubClient.getPayment(paymentHash);
     } catch (error) {
-      if (error instanceof FiberRpcError) {
-        return null;
-      }
+      if (error instanceof FiberRpcError) return null;
       throw error;
     }
     if (!payment || typeof payment.payment_hash !== 'string') {
       return null;
     }
-    const result: FiberPaymentResult = {
-      paymentHash: normalizeHex(payment.payment_hash),
-      paymentPreimage: payment.payment_preimage
-        ? normalizeHex(payment.payment_preimage)
-        : null,
-      status: normalizePaymentStatus(payment.status),
-      feeShannons: parseHexUint(payment.fee ?? '0x0').toString(),
-      latencyMs: 0,
-    };
-    if (payment.failed_error) {
-      result.failedError = payment.failed_error;
-    }
-    return result;
+    return toPaymentResult(payment);
   }
 
   async cancelHoldInvoice(
@@ -647,11 +539,10 @@ export class LiveFiberEngine implements FiberEngine {
     const startedAt = Date.now();
     try {
       const result = await this.hubClient.cancelInvoice(paymentHash);
-      const latencyMs = Math.max(0, Date.now() - startedAt);
       const status = result?.status
         ? normalizeInvoiceStatus(result.status)
         : 'Cancelled';
-      return { status, latencyMs };
+      return { status, latencyMs: Math.max(0, Date.now() - startedAt) };
     } catch (error) {
       // fnn returns an error when cancelling an already-cancelled invoice.
       // Treat it idempotently as a successful Cancelled result.
@@ -674,11 +565,8 @@ export class LiveFiberEngine implements FiberEngine {
       params.paymentHash,
       params.paymentPreimage,
     );
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    const status = result?.status
-      ? normalizeInvoiceStatus(result.status)
-      : 'Paid';
-    return { status, latencyMs };
+    const status = result?.status ? normalizeInvoiceStatus(result.status) : 'Paid';
+    return { status, latencyMs: Math.max(0, Date.now() - startedAt) };
   }
 
   async sendPayout(params: {
@@ -687,13 +575,7 @@ export class LiveFiberEngine implements FiberEngine {
     customRecords?: Record<string, string>;
     onDispatched?: (paymentHash: Hex) => void;
   }): Promise<FiberPaymentResult> {
-    const amount = BigInt(params.amountShannons);
-    if (amount <= 0n) {
-      throw new RangeError(
-        `Payout amount must be positive, got ${params.amountShannons}`,
-      );
-    }
-
+    const amount = parsePositiveAmount(params.amountShannons, 'Payout amount');
     const customRecords = encodeCustomRecords(params.customRecords);
     const sendParams: SendPaymentRpcParams = {
       target_pubkey: params.targetPubkey,
@@ -739,41 +621,14 @@ export class LiveFiberEngine implements FiberEngine {
       }
     }
 
-    const status = normalizePaymentStatus(last.status);
-    const result: FiberPaymentResult = {
-      paymentHash: last.payment_hash
-        ? normalizeHex(last.payment_hash)
-        : paymentHash,
-      paymentPreimage: last.payment_preimage
-        ? normalizeHex(last.payment_preimage)
-        : null,
-      status,
-      feeShannons: parseHexUint(last.fee ?? '0x0').toString(),
-      latencyMs: Math.max(0, Date.now() - startedAt),
-    };
-    if (last.failed_error) {
-      result.failedError = last.failed_error;
-    }
-    return result;
+    return toPaymentResult(last, startedAt, paymentHash);
   }
 
   async getClusterSnapshot(): Promise<NodeBalanceSnapshot[]> {
     return Promise.all(
       this.config.nodes.map(async (node): Promise<NodeBalanceSnapshot> => {
         const client = this.clients.get(node.id);
-        if (!client) {
-          return {
-            nodeId: node.id,
-            name: node.name,
-            role: node.role,
-            pubkey: node.pubkey,
-            localBalanceShannons: '0',
-            remoteBalanceShannons: '0',
-            pendingHoldShannons: '0',
-            channelCount: 0,
-            connected: false,
-          };
-        }
+        if (!client) return disconnectedSnapshot(node);
         try {
           const info = await client.nodeInfo();
           const listed = await client.listChannels({ include_closed: false });
@@ -792,7 +647,7 @@ export class LiveFiberEngine implements FiberEngine {
             nodeId: node.id,
             name: node.name,
             role: node.role,
-            pubkey: info.pubkey ? normalizePubkey(info.pubkey) : node.pubkey,
+            pubkey: info.pubkey ? normalizeHex(info.pubkey) : node.pubkey,
             localBalanceShannons: local.toString(),
             remoteBalanceShannons: remote.toString(),
             pendingHoldShannons: pending.toString(),
@@ -800,17 +655,7 @@ export class LiveFiberEngine implements FiberEngine {
             connected: true,
           };
         } catch {
-          return {
-            nodeId: node.id,
-            name: node.name,
-            role: node.role,
-            pubkey: node.pubkey,
-            localBalanceShannons: '0',
-            remoteBalanceShannons: '0',
-            pendingHoldShannons: '0',
-            channelCount: 0,
-            connected: false,
-          };
+          return disconnectedSnapshot(node);
         }
       }),
     );

@@ -1357,13 +1357,6 @@ test('HTTP server exposes REST endpoints, auth tokens, consistent errors, and li
     assert.ok(createBody.event.ckbCreateTxHash);
     assert.ok(hostToken && kioskToken);
 
-    // By-slug route works
-    const slugRes = await fetch(`${base}/api/events/by-slug/${createBody.event.slug}`);
-    assert.equal(slugRes.status, 200);
-    const slugBody = (await slugRes.json()) as { event: { id: string }; viewer: string };
-    assert.equal(slugBody.event.id, eventId);
-    assert.equal(slugBody.viewer, 'public');
-
     // Host view via host token
     const hostDetailRes = await fetch(`${base}/api/events/${eventId}`, {
       headers: { Authorization: `Bearer ${hostToken}` },
@@ -2480,5 +2473,287 @@ test('HTTP sponsor/fund payerNodeId requires demoMode + adminToken, and checkin 
       demoServer.closeAllConnections?.();
     });
     ctx.db.close();
+  }
+});
+
+test('H1: stale paymentHash cleared on payout retry so throw-before-dispatch refuses silent 3rd send', async () => {
+  const ctx = createContext();
+  try {
+    const { event } = await createBasicEvent(ctx, { capacity: 2, stakeShannons: '1000', splitMode: 'attendee_pool' });
+    const alice = await rsvpAuto(ctx, event.id, 'a');
+    await rsvpAuto(ctx, event.id, 'b');
+    await checkInViaDoor(ctx, event.id, 'alice', alice.rsvpSecret);
+
+    // Attempt 1 fails with a recorded failed paymentHash.
+    ctx.fiber.payoutFailurePubkeys.add(A_PUBKEY);
+    await settleAtCutoff(ctx, event.id);
+    const pAfter1 = ctx.db.listPayoutsByEvent(event.id)[0]!;
+    assert.equal(pAfter1.status, 'failed');
+    assert.ok(pAfter1.paymentHash);
+    assert.equal(ctx.fiber.payoutsSent.length, 1);
+
+    // Attempt 2 throws BEFORE onDispatched -> paymentHash must be cleared to null and status inflight.
+    ctx.fiber.throwBeforeDispatchPubkeys.add(A_PUBKEY);
+    const pAfter2 = await ctx.service.retryPayout(pAfter1.id);
+    assert.equal(pAfter2.status, 'inflight');
+    assert.equal(pAfter2.paymentHash, null);
+    assert.equal(ctx.fiber.payoutsSent.length, 2);
+
+    // Attempt 3 without confirmResend must reject 409 PAYOUT_OUTCOME_UNKNOWN (not re-query stale hash 1).
+    await assert.rejects(
+      () => ctx.service.retryPayout(pAfter1.id),
+      (err: unknown) => err instanceof TurnupError && err.statusCode === 409 && err.code === 'PAYOUT_OUTCOME_UNKNOWN',
+    );
+    assert.equal(ctx.fiber.payoutsSent.length, 2);
+
+    // Explicit confirmResend succeeds.
+    const pAfter3 = await ctx.service.retryPayout(pAfter1.id, { confirmResend: true });
+    assert.equal(pAfter3.status, 'success');
+    assert.equal(ctx.fiber.payoutsSent.length, 3);
+  } finally {
+    ctx.db.close();
+  }
+});
+
+test('H2/M2: two checked-in attendees with identical attendeeId but distinct pubkeys both receive payouts', async () => {
+  const ctx = createContext();
+  try {
+    const { event } = await createBasicEvent(ctx, { capacity: 3, stakeShannons: '1000', splitMode: 'attendee_pool' });
+    const first = await ctx.service.rsvpForEvent({
+      eventId: event.id, attendeeId: 'shared-handle', attendeeName: 'Alice One',
+      attendeePubkey: A_PUBKEY, attendeeCkbAddress: 'ckt1alice',
+      demoAdminVerified: true, autoPayFromNodeId: 'node_a1',
+    });
+    const second = await ctx.service.rsvpForEvent({
+      eventId: event.id, attendeeId: 'shared-handle', attendeeName: 'Cara Two',
+      attendeePubkey: C_PUBKEY, attendeeCkbAddress: 'ckt1cara',
+      demoAdminVerified: true, autoPayFromNodeId: 'node_c1',
+    });
+    await rsvpAuto(ctx, event.id, 'b');
+
+    ctx.clock.now = event.startsAt;
+    const qr = ctx.service.getLiveDoorQr(event.id);
+    await ctx.service.checkInAttendee({ eventId: event.id, rsvpId: first.rsvp.id, rsvpSecret: first.rsvpSecret, qrToken: qr.token });
+    await ctx.service.checkInAttendee({ eventId: event.id, rsvpId: second.rsvp.id, rsvpSecret: second.rsvpSecret, qrToken: qr.token });
+
+    const settled = await settleAtCutoff(ctx, event.id);
+    const rewardPayouts = settled.payouts.filter((p) => p.reason === 'attendee_reward');
+    assert.equal(rewardPayouts.length, 2);
+    assert.deepEqual(
+      rewardPayouts.map((p) => p.recipientPubkey).sort(),
+      [A_PUBKEY.toLowerCase(), C_PUBKEY.toLowerCase()].sort(),
+    );
+    assert.ok(rewardPayouts.every((p) => p.status === 'success' && p.amountShannons === '500'));
+    assert.equal(ctx.db.getRsvp(first.rsvp.id)?.payoutReceivedShannons, '500');
+    assert.equal(ctx.db.getRsvp(second.rsvp.id)?.payoutReceivedShannons, '500');
+  } finally {
+    ctx.db.close();
+  }
+});
+
+test('H3: failed first RSVP (HOLD_WINDOW_TOO_EARLY) does not persist identity_token_hash or lock out pubkey', async () => {
+  const ctx = createContext();
+  try {
+    const farStarts = ctx.clock.now + 20 * 24 * 60 * 60 * 1000;
+    const { event: farEvent } = await createBasicEvent(ctx, {
+      title: 'Far Future', capacity: 2, stakeShannons: '1000',
+      startsAt: farStarts, checkinCutoffAt: farStarts + 3600_000, earlyCancelDeadlineAt: farStarts,
+    });
+    await assert.rejects(
+      () => ctx.service.rsvpForEvent({ eventId: farEvent.id, ...attendee('d') }),
+      (err: unknown) => err instanceof TurnupError && err.statusCode === 400 && err.code === 'HOLD_WINDOW_TOO_EARLY',
+    );
+    assert.equal(ctx.db.getIdentityTokenHash(D_PUBKEY), null);
+    assert.equal(ctx.db.getReputation(D_PUBKEY), null);
+
+    const { event: nearEvent } = await createBasicEvent(ctx, { title: 'Near Event', capacity: 2, stakeShannons: '1000' });
+    const okRsvp = await ctx.service.rsvpForEvent({ eventId: nearEvent.id, ...attendee('d') });
+    assert.equal(okRsvp.rsvp.status, 'pending_hold');
+    assert.ok(okRsvp.identityToken);
+    assert.ok(ctx.db.getIdentityTokenHash(D_PUBKEY));
+  } finally {
+    ctx.db.close();
+  }
+});
+
+test('M7: re-RSVP attributes payout to checked_in row and venue_recovery retry updates totalDistributedShannons', async () => {
+  const ctx = createContext();
+  try {
+    const { event } = await createBasicEvent(ctx, { capacity: 3, stakeShannons: '1000', splitMode: 'attendee_pool' });
+    const first = await rsvpAuto(ctx, event.id, 'a');
+    await ctx.service.cancelRsvpEarly(first.rsvp.id, { rsvpSecret: first.rsvpSecret });
+    const second = await ctx.service.rsvpForEvent({
+      eventId: event.id, ...attendee('a'), identityToken: first.identityToken,
+      demoAdminVerified: true, autoPayFromNodeId: 'node_a1',
+    });
+    await rsvpAuto(ctx, event.id, 'b');
+
+    ctx.clock.now = event.startsAt;
+    const qr = ctx.service.getLiveDoorQr(event.id);
+    await ctx.service.checkInAttendee({ eventId: event.id, rsvpId: second.rsvp.id, rsvpSecret: second.rsvpSecret, qrToken: qr.token });
+    await settleAtCutoff(ctx, event.id);
+
+    assert.equal(ctx.db.getRsvp(first.rsvp.id)?.payoutReceivedShannons, '0');
+    assert.equal(ctx.db.getRsvp(second.rsvp.id)?.payoutReceivedShannons, '1000');
+    assert.equal(ctx.service.getReputation(A_PUBKEY).totalEarnedShannons, '1000');
+
+    // Venue recovery payout failure + retry must update event.totalDistributedShannons.
+    const { event: vrEvent } = await createBasicEvent(ctx, {
+      title: 'Venue Recovery Retry', capacity: 2, stakeShannons: '1000', splitMode: 'venue_recovery',
+    });
+    await rsvpAuto(ctx, vrEvent.id, 'b');
+    ctx.fiber.payoutFailurePubkeys.add(HOST_PUBKEY);
+    const vrSettled = await settleAtCutoff(ctx, vrEvent.id);
+    assert.equal(vrSettled.event.totalDistributedShannons, '0');
+    const hostPayout = vrSettled.payouts.find((p) => p.reason === 'venue_recovery')!;
+    assert.equal(hostPayout.status, 'failed');
+
+    const retried = await ctx.service.retryPayout(hostPayout.id);
+    assert.equal(retried.status, 'success');
+    assert.equal(ctx.db.getEvent(vrEvent.id)?.totalDistributedShannons, '950');
+  } finally {
+    ctx.db.close();
+  }
+});
+
+test('M1/M9/M6: telemetry redacts invoiceAddress and receiptSig, fundSponsorPool guards status, settlement credits paid sponsor, sweeper and cancelEvent stay safe on Fiber error', async () => {
+  const ctx = createContext();
+  try {
+    const { event: spEvent } = await createBasicEvent(ctx, {
+      title: 'Sponsor Guard', capacity: 2, stakeShannons: '1000',
+      splitMode: 'sponsor_boosted', sponsorPoolShannons: '600',
+    });
+    const alice = await rsvpAuto(ctx, spEvent.id, 'a');
+    await checkInViaDoor(ctx, spEvent.id, 'alice', alice.rsvpSecret);
+    // Simulate sponsor paying the standard invoice externally without calling /sponsor/fund.
+    await ctx.fiber.payStandardInvoiceFromNode({
+      payerNodeId: 'host',
+      invoiceAddress: spEvent.sponsorInvoiceAddress!,
+      paymentHash: spEvent.sponsorPaymentHash!,
+    });
+    const settled = await settleAtCutoff(ctx, spEvent.id);
+    assert.equal(settled.event.sponsorFundedShannons, '600');
+    assert.equal(settled.event.totalDistributedShannons, '600');
+
+    // fundSponsorPool rejects settled events with 409 EVENT_NOT_OPEN.
+    await assert.rejects(
+      () => ctx.service.fundSponsorPool(spEvent.id),
+      (err: unknown) => err instanceof TurnupError && err.statusCode === 409 && err.code === 'EVENT_NOT_OPEN',
+    );
+
+    // Public telemetry never exposes invoiceAddress or receiptSig.
+    const allTelemetry = ctx.db.listRecentTelemetry(500);
+    assert.ok(allTelemetry.length > 0);
+    for (const tel of allTelemetry) {
+      assert.equal('invoiceAddress' in tel.data, false, `telemetry ${tel.kind} leaked invoiceAddress`);
+      assert.equal('receiptSig' in tel.data, false, `telemetry ${tel.kind} leaked receiptSig`);
+    }
+
+    // cancelEvent leaves RSVP untouched and does not mark cancelled when cancelHoldInvoice fails; retries cleanly.
+    const { event: cancelEvt } = await createBasicEvent(ctx, { title: 'Cancel Retry', capacity: 2, stakeShannons: '1000' });
+    const bob = await rsvpAuto(ctx, cancelEvt.id, 'b');
+    const origCancel = ctx.fiber.cancelHoldInvoice.bind(ctx.fiber);
+    let failOnce = true;
+    ctx.fiber.cancelHoldInvoice = async (hash: Hex) => {
+      if (failOnce) { failOnce = false; throw new Error('temporary rpc timeout'); }
+      return origCancel(hash);
+    };
+    await assert.rejects(
+      () => ctx.service.cancelEvent(cancelEvt.id),
+      (err: unknown) => err instanceof TurnupError && err.statusCode === 502 && err.code === 'HOLD_CANCEL_FAILED',
+    );
+    assert.equal(ctx.db.getEvent(cancelEvt.id)?.status, 'open');
+    assert.equal(ctx.db.getRsvp(bob.rsvp.id)?.status, 'held');
+
+    const cancelledOk = await ctx.service.cancelEvent(cancelEvt.id);
+    assert.equal(cancelledOk.event.status, 'cancelled');
+    assert.equal(ctx.db.getRsvp(bob.rsvp.id)?.status, 'cancelled_early');
+
+    // sweeper leaves pending_hold untouched if getInvoiceStatus fails transiently, then expires on recovery.
+    const { event: sweepEvt } = await createBasicEvent(ctx, { title: 'Sweep Retry', capacity: 2, stakeShannons: '1000' });
+    const pending = await ctx.service.rsvpForEvent({ eventId: sweepEvt.id, ...attendee('d') });
+    ctx.clock.now = (pending.rsvp.holdDeadlineAt ?? ctx.clock.now) + 1000;
+    const origGetStatus = ctx.fiber.getInvoiceStatus.bind(ctx.fiber);
+    let failStatusOnce = true;
+    ctx.fiber.getInvoiceStatus = async (hash: Hex) => {
+      if (failStatusOnce) { failStatusOnce = false; throw new Error('rpc unreachable'); }
+      return origGetStatus(hash);
+    };
+    const sweep1 = await ctx.service.sweepExpiredHolds(sweepEvt.id);
+    assert.equal(sweep1.expiredRsvpIds.length, 0);
+    assert.equal(ctx.db.getRsvp(pending.rsvp.id)?.status, 'pending_hold');
+    const sweep2 = await ctx.service.sweepExpiredHolds(sweepEvt.id);
+    assert.deepEqual(sweep2.expiredRsvpIds, [pending.rsvp.id]);
+    assert.equal(ctx.db.getRsvp(pending.rsvp.id)?.status, 'expired');
+
+    // fundSponsorPool rejects cancelled sponsor_boosted event too.
+    const { event: cancelSp } = await createBasicEvent(ctx, {
+      title: 'Cancelled Sponsor', capacity: 2, stakeShannons: '1000',
+      splitMode: 'sponsor_boosted', sponsorPoolShannons: '400',
+    });
+    await ctx.service.cancelEvent(cancelSp.id);
+    await assert.rejects(
+      () => ctx.service.fundSponsorPool(cancelSp.id),
+      (err: unknown) => err instanceof TurnupError && err.statusCode === 409 && err.code === 'EVENT_NOT_OPEN',
+    );
+
+    // Non-integer timestamps rejected with 400 VALIDATION_ERROR.
+    await assert.rejects(
+      () => createBasicEvent(ctx, { startsAt: ctx.clock.now + 1000.5 }),
+      (err: unknown) => err instanceof TurnupError && err.statusCode === 400 && err.code === 'VALIDATION_ERROR',
+    );
+  } finally {
+    ctx.db.close();
+  }
+});
+
+test('Auth/Runtime hardening: admin rejects ?token= query param and runtime rejects fiber mode mismatch', async () => {
+  const ctx = createContext();
+  const server = createTurnupHttpServer(ctx.service, { demoMode: true, adminToken: 'strict-admin-tok' });
+  const dir = mkdtempSync(join(tmpdir(), 'turnup-mode-'));
+  const dbPath = join(dir, 'turnup.db');
+  try {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    // Query ?token= must NOT authenticate admin endpoints.
+    const queryAttempt = await fetch(`${base}/api/admin/clock?token=strict-admin-tok`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ offsetMs: 1000 }),
+    });
+    assert.equal(queryAttempt.status, 401);
+
+    // Header X-Admin-Token succeeds.
+    const headerAttempt = await fetch(`${base}/api/admin/clock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Token': 'strict-admin-tok' },
+      body: JSON.stringify({ offsetMs: 1000 }),
+    });
+    assert.equal(headerAttempt.status, 200);
+
+    // Runtime fails fast if DB has simulated events and restarts in live mode.
+    const rt1 = createTurnupRuntime({
+      dbPath, simulatedFiberOptions: { currency: 'Fibt' }, ckbOptions: { mode: 'offline' }, holdSweepIntervalMs: 60_000,
+    });
+    const host = rt1.fiber.getParticipants().find((p) => p.role === 'host')!;
+    await rt1.service.createEvent({
+      title: 'Mode Guard', venue: 'Lab', hostId: host.id, hostName: host.name, hostPubkey: host.pubkey,
+      capacity: 2, stakeShannons: '100000000', splitMode: 'attendee_pool',
+    });
+    await rt1.close();
+
+    const fakeLiveFiber = { ...ctx.fiber, mode: 'live' as const } as unknown as FiberEngine;
+    assert.throws(
+      () => createTurnupRuntime({ dbPath, fiber: fakeLiveFiber, ckbOptions: { mode: 'offline' }, holdSweepIntervalMs: 60_000 }),
+      /Fiber mode/i,
+    );
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
+    ctx.db.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

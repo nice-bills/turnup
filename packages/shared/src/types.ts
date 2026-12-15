@@ -406,6 +406,29 @@ export const SETTLE_TLC_BUFFER_MS = 2 * 60 * 60 * 1000; // 2 hours past cutoff
 export const MAX_EVENT_CAPACITY = 65_535; // u16 limit in CKB Event Cell counts
 export const PROTOCOL_FEE_BPS = 500n; // 5.00% on venue_recovery forfeited no-shows only
 
+/**
+ * Compute fnn final_expiry_delta for a Hold Invoice locked until check-in cutoff
+ * plus settlement buffer. Rejects cutoffs >14 days away and clamps <16 hours up.
+ */
+export function computeHoldFinalExpiryDeltaMs(
+  checkinCutoffAt: number,
+  nowMs: number = Date.now(),
+): number {
+  if (!Number.isFinite(checkinCutoffAt)) {
+    throw new RangeError(`checkinCutoffAt must be a finite timestamp, got ${checkinCutoffAt}`);
+  }
+  if (!Number.isFinite(nowMs)) {
+    throw new RangeError(`nowMs must be a finite timestamp, got ${nowMs}`);
+  }
+  const rawDelta = Math.trunc(checkinCutoffAt + SETTLE_TLC_BUFFER_MS - nowMs);
+  if (rawDelta > MAX_HOLD_TLC_DELTA_MS) {
+    throw new RangeError(
+      'Event cutoff is more than 14 days away; open Hold Invoice within 14 days of cutoff',
+    );
+  }
+  return Math.max(MIN_HOLD_TLC_DELTA_MS, rawDelta);
+}
+
 export function computeReputationTier(attendedCount: number, noShowCount: number): {
   reliabilityScore: number;
   tier: ReputationTier;

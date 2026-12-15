@@ -16,8 +16,7 @@ import type {
   Hex,
 } from '@turnup/shared';
 import {
-  KIND_EVENT,
-  KIND_REPUTATION,
+  STATUS_SETTLED,
   ZERO_HASH,
   buildEventCreationCellData,
   buildEventTypeArgs,
@@ -30,13 +29,10 @@ import {
   encodeEventCellData,
   encodeReputationCellData,
   hexToBytes,
-  validateCellData,
   validateEventCreation,
-  validateEventFinalization,
   validateReputationCreation,
   validateReputationUpdate,
 } from './codec.js';
-import type { EventCellData, ReputationCellData } from './codec.js';
 
 export const DEFAULT_TESTNET_RPC_URL = 'https://testnet.ckbapp.dev/';
 export const TESTNET_FALLBACK_RPC_URL = 'https://testnet.ckb.dev/';
@@ -72,36 +68,52 @@ export interface CreateCkbClientOptions extends Omit<LiveCkbClientOptions, 'mode
   mode?: 'testnet' | 'devnet' | 'offline';
 }
 
-function envPrivateKey(): Hex | undefined {
+export function resolvePrivateKey(
+  explicit?: Hex,
+  options: { includeGenericEnv?: boolean } = {},
+): Hex | undefined {
+  const explicitTurnupMode = process.env.TURNUP_CKB_MODE?.toLowerCase();
+  const allowGeneric =
+    options.includeGenericEnv ??
+    (explicitTurnupMode === 'testnet' || explicitTurnupMode === 'devnet');
   const key =
+    explicit ??
     process.env.TURNUP_CKB_PRIVATE_KEY ??
-    process.env.CKB_TESTNET_PRIVATE_KEY ??
-    process.env.CKB_PRIVATE_KEY ??
-    process.env.TURNUP_DEPLOYER_PRIVATE_KEY;
+    process.env.TURNUP_DEPLOYER_PRIVATE_KEY ??
+    (allowGeneric
+      ? process.env.CKB_TESTNET_PRIVATE_KEY ?? process.env.CKB_PRIVATE_KEY
+      : undefined);
   if (!key) return undefined;
   const trimmed = key.trim();
   if (!/^0x[0-9a-fA-F]{64}$/.test(trimmed)) {
-    throw new Error('CKB private key env var must be a 0x-prefixed 32-byte hex string');
+    throw new Error('CKB private key must be a 0x-prefixed 32-byte hex string');
   }
   return trimmed.toLowerCase() as Hex;
 }
 
-function moduleDir(): string {
+export function moduleDir(): string {
   return dirname(fileURLToPath(import.meta.url));
+}
+
+function sanitizeRpcUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.origin === 'null' ? '[redacted-rpc-url]' : parsed.origin;
+  } catch {
+    return '[redacted-rpc-url]';
+  }
 }
 
 /** Locate the compiled turnup-registry RISC-V ELF binary if present. */
 export function resolveRegistryBinaryPath(): string | null {
+  const rel = 'contracts/turnup-registry/target/riscv64imac-unknown-none-elf/release/turnup-registry';
   const candidates = [
-    resolve(moduleDir(), '../../contracts/turnup-registry/target/riscv64imac-unknown-none-elf/release/turnup-registry'),
-    resolve(moduleDir(), '../contracts/turnup-registry/target/riscv64imac-unknown-none-elf/release/turnup-registry'),
-    resolve(process.cwd(), 'contracts/turnup-registry/target/riscv64imac-unknown-none-elf/release/turnup-registry'),
-    resolve(process.cwd(), 'packages/ckb/contracts/turnup-registry/target/riscv64imac-unknown-none-elf/release/turnup-registry'),
+    resolve(moduleDir(), '../..', rel),
+    resolve(moduleDir(), '..', rel),
+    resolve(process.cwd(), rel),
+    resolve(process.cwd(), 'packages/ckb', rel),
   ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
+  return candidates.find((candidate) => existsSync(candidate)) ?? null;
 }
 
 /** Compute the data2 code hash that would be produced by deploying the local ELF. */
@@ -125,10 +137,7 @@ function resolveDeploymentConfigPath(explicitPath?: string): string | null {
     resolve(process.cwd(), 'deployment.testnet.json'),
     resolve(process.cwd(), 'packages/ckb/deployment.testnet.json'),
   ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
+  return candidates.find((candidate) => existsSync(candidate)) ?? null;
 }
 
 export function loadDeploymentConfig(explicitPath?: string): CkbDeploymentConfig | null {
@@ -163,41 +172,18 @@ export function explorerTxUrl(txHash: Hex): string {
   return `${EXPLORER_TX_BASE_URL}${txHash}`;
 }
 
-export interface InspectedCkbCell {
-  txHash: Hex;
-  explorerUrl: string;
-  mode: 'testnet' | 'devnet' | 'offline';
-  cellDataHex: Hex;
-  kind: 'event' | 'reputation';
-  event?: EventCellData;
-  reputation?: ReputationCellData;
-}
-
-/** Decode a `TNUP` cell's data hex into its typed representation for inspection. */
-export function decodeInspectableCellData(
-  cellDataHex: Hex,
-): Pick<InspectedCkbCell, 'kind' | 'event' | 'reputation'> {
-  const kindByte = validateCellData(cellDataHex);
-  if (kindByte === KIND_EVENT) {
-    return { kind: 'event', event: decodeEventCellData(cellDataHex) };
-  }
-  if (kindByte === KIND_REPUTATION) {
-    return { kind: 'reputation', reputation: decodeReputationCellData(cellDataHex) };
-  }
-  throw new Error(`Unknown TNUP cell kind: ${String(kindByte)}`);
-}
-
-function buildInspectedCell(
+function buildTxReceipt(
   txHash: Hex,
   mode: 'testnet' | 'devnet' | 'offline',
   cellDataHex: Hex,
-): InspectedCkbCell {
+  blockNumber?: string,
+): CkbTxReceipt {
   return {
-    txHash: txHash.toLowerCase() as Hex,
+    txHash,
     explorerUrl: explorerTxUrl(txHash),
     mode,
     cellDataHex,
-    ...decodeInspectableCellData(cellDataHex),
+    ...(blockNumber ? { blockNumber } : {}),
   };
 }
 
@@ -212,7 +198,6 @@ export class OfflineCkbClient implements CkbClient {
   private readonly eventsByEventId = new Map<string, Uint8Array>();
   private readonly eventsByTxHash = new Map<string, Uint8Array>();
   private readonly reputationsByAttendee = new Map<string, Uint8Array>();
-  private readonly reputationsByTxHash = new Map<string, Uint8Array>();
 
   constructor() {
     this.contractCodeHash = sha256Hex('turnup-registry:offline:v1');
@@ -222,21 +207,20 @@ export class OfflineCkbClient implements CkbClient {
     return explorerTxUrl(txHash);
   }
 
+  private stateMaps(): Array<[string, Map<string, Uint8Array>, boolean]> {
+    return [
+      ['eventsByEventId', this.eventsByEventId, false],
+      ['eventsByTxHash', this.eventsByTxHash, true],
+      ['reputationsByAttendee', this.reputationsByAttendee, true],
+    ];
+  }
+
   exportState(): string {
-    const serializeMap = (map: Map<string, Uint8Array>): Record<string, Hex> => {
-      const out: Record<string, Hex> = {};
-      for (const [key, value] of map) {
-        out[key] = bytesToHex(value);
-      }
-      return out;
-    };
-    return JSON.stringify({
-      version: 1,
-      eventsByEventId: serializeMap(this.eventsByEventId),
-      eventsByTxHash: serializeMap(this.eventsByTxHash),
-      reputationsByAttendee: serializeMap(this.reputationsByAttendee),
-      reputationsByTxHash: serializeMap(this.reputationsByTxHash),
-    });
+    const out: Record<string, unknown> = { version: 1 };
+    for (const [name, map] of this.stateMaps()) {
+      out[name] = Object.fromEntries(Array.from(map, ([k, v]) => [k, bytesToHex(v)]));
+    }
+    return JSON.stringify(out);
   }
 
   importState(serialized: string): void {
@@ -248,59 +232,27 @@ export class OfflineCkbClient implements CkbClient {
         `OfflineCkbClient.importState: invalid JSON (${error instanceof Error ? error.message : String(error)})`,
       );
     }
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('OfflineCkbClient.importState: expected a JSON object');
     }
     const state = parsed as Record<string, unknown>;
-    const readMap = (
-      key: string,
-      lowerCaseKeys: boolean,
-      required: boolean,
-    ): Map<string, Uint8Array> => {
-      const raw = state[key];
-      if (raw === undefined && !required) return new Map();
-      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-        throw new Error(`OfflineCkbClient.importState: "${key}" must be an object map`);
+    const hydrated = this.stateMaps().map(([name, target, lowerCaseKeys]) => {
+      const raw = state[name];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error(`OfflineCkbClient.importState: "${name}" must be an object map`);
       }
-      const map = new Map<string, Uint8Array>();
-      for (const [mapKey, mapValue] of Object.entries(raw as Record<string, unknown>)) {
-        if (typeof mapValue !== 'string' || !/^0x[0-9a-fA-F]*$/.test(mapValue)) {
-          throw new Error(
-            `OfflineCkbClient.importState: "${key}" entry "${mapKey}" must be a hex string`,
-          );
-        }
-        const normalizedKey = lowerCaseKeys ? mapKey.toLowerCase() : mapKey;
-        map.set(normalizedKey, hexToBytes(mapValue));
-      }
-      return map;
-    };
-
-    const importedEventsByEventId = readMap('eventsByEventId', false, true);
-    const importedEventsByTxHash = readMap('eventsByTxHash', true, true);
-    const importedReputationsByAttendee = readMap('reputationsByAttendee', true, true);
-    const importedReputationsByTxHash = readMap('reputationsByTxHash', true, false);
-
-    this.eventsByEventId.clear();
-    this.eventsByTxHash.clear();
-    this.reputationsByAttendee.clear();
-    this.reputationsByTxHash.clear();
-    for (const [key, value] of importedEventsByEventId) this.eventsByEventId.set(key, value);
-    for (const [key, value] of importedEventsByTxHash) this.eventsByTxHash.set(key, value);
-    for (const [key, value] of importedReputationsByAttendee) {
-      this.reputationsByAttendee.set(key, value);
+      const entries: Array<[string, Uint8Array]> = Object.entries(raw as Record<string, unknown>).map(
+        ([mapKey, mapValue]) => [
+          lowerCaseKeys ? mapKey.toLowerCase() : mapKey,
+          hexToBytes(mapValue as string),
+        ],
+      );
+      return [target, entries] as const;
+    });
+    for (const [target, entries] of hydrated) {
+      target.clear();
+      for (const [k, v] of entries) target.set(k, v);
     }
-    for (const [key, value] of importedReputationsByTxHash) {
-      this.reputationsByTxHash.set(key, value);
-    }
-  }
-
-  private receipt(txHash: Hex, cellDataHex: Hex): CkbTxReceipt {
-    return {
-      txHash,
-      explorerUrl: this.getExplorerTxUrl(txHash),
-      mode: 'offline',
-      cellDataHex,
-    };
   }
 
   async anchorEvent(params: CkbAnchorEventParams): Promise<CkbTxReceipt> {
@@ -308,13 +260,10 @@ export class OfflineCkbClient implements CkbClient {
     validateEventCreation(data);
     const bytes = encodeEventCellData(data);
     const cellDataHex = bytesToHex(bytes);
-    const txHash = sha256Hex(
-      `turnup:offline:event-anchor:${params.eventId}:${cellDataHex}`,
-    );
-    const key = params.eventId;
-    this.eventsByEventId.set(key, bytes);
+    const txHash = sha256Hex(`turnup:offline:event-anchor:${params.eventId}:${cellDataHex}`);
+    this.eventsByEventId.set(params.eventId, bytes);
     this.eventsByTxHash.set(txHash.toLowerCase(), bytes);
-    return this.receipt(txHash, cellDataHex);
+    return buildTxReceipt(txHash, 'offline', cellDataHex);
   }
 
   async finalizeEventProof(params: CkbFinalizeEventParams): Promise<CkbTxReceipt> {
@@ -323,9 +272,7 @@ export class OfflineCkbClient implements CkbClient {
         ? this.eventsByTxHash.get(params.previousTxHash.toLowerCase())
         : undefined) ?? this.eventsByEventId.get(params.eventId);
     if (!previousBytes) {
-      throw new Error(
-        `OfflineCkbClient: no anchored event cell found for event ${params.eventId}`,
-      );
+      throw new Error(`OfflineCkbClient: no anchored event cell found for event ${params.eventId}`);
     }
     const previous = decodeEventCellData(previousBytes);
     const next = buildFinalizedEventCellData(previous, {
@@ -333,7 +280,6 @@ export class OfflineCkbClient implements CkbClient {
       checkedInCount: params.checkedInCount,
       noShowCount: params.noShowCount,
     });
-    validateEventFinalization(previous, next);
     const bytes = encodeEventCellData(next);
     const cellDataHex = bytesToHex(bytes);
     const txHash = sha256Hex(
@@ -341,7 +287,7 @@ export class OfflineCkbClient implements CkbClient {
     );
     this.eventsByEventId.set(params.eventId, bytes);
     this.eventsByTxHash.set(txHash.toLowerCase(), bytes);
-    return this.receipt(txHash, cellDataHex);
+    return buildTxReceipt(txHash, 'offline', cellDataHex);
   }
 
   async updateReputation(params: CkbUpdateReputationParams): Promise<CkbTxReceipt> {
@@ -355,8 +301,7 @@ export class OfflineCkbClient implements CkbClient {
     const key = params.attendeePubkey.toLowerCase();
     const previousBytes = this.reputationsByAttendee.get(key);
     if (previousBytes) {
-      const previous = decodeReputationCellData(previousBytes);
-      validateReputationUpdate(previous, next);
+      validateReputationUpdate(decodeReputationCellData(previousBytes), next);
     } else {
       validateReputationCreation(next);
     }
@@ -366,17 +311,7 @@ export class OfflineCkbClient implements CkbClient {
       `turnup:offline:reputation:${key}:${cellDataHex}:${previousBytes ? 'update' : 'create'}`,
     );
     this.reputationsByAttendee.set(key, bytes);
-    this.reputationsByTxHash.set(txHash.toLowerCase(), bytes);
-    return this.receipt(txHash, cellDataHex);
-  }
-
-  inspectCell(txHash: Hex): InspectedCkbCell {
-    const normalized = txHash.toLowerCase();
-    const bytes = this.eventsByTxHash.get(normalized) ?? this.reputationsByTxHash.get(normalized);
-    if (!bytes) {
-      throw new Error(`OfflineCkbClient: no anchored cell found for tx ${txHash}`);
-    }
-    return buildInspectedCell(txHash, 'offline', bytesToHex(bytes));
+    return buildTxReceipt(txHash, 'offline', cellDataHex);
   }
 
   async getStatus(): Promise<{
@@ -425,11 +360,8 @@ export class LiveCkbClient implements CkbClient {
 
   constructor(options: LiveCkbClientOptions = {}) {
     this.mode = options.mode ?? 'testnet';
-    this.privateKey = options.privateKey ?? envPrivateKey();
-    this.rpcUrl =
-      options.rpcUrl ??
-      process.env.TURNUP_CKB_RPC_URL ??
-      DEFAULT_TESTNET_RPC_URL;
+    this.privateKey = resolvePrivateKey(options.privateKey);
+    this.rpcUrl = options.rpcUrl ?? process.env.TURNUP_CKB_RPC_URL ?? DEFAULT_TESTNET_RPC_URL;
     this.waitForConfirmationMs = options.waitForConfirmationMs ?? 60_000;
     this.deploymentConfig =
       options.deploymentConfig !== undefined
@@ -513,19 +445,12 @@ export class LiveCkbClient implements CkbClient {
     const typeScript = this.registryTypeScript(params.typeArgsHex ?? '0x');
 
     const tx = ccc.Transaction.from({
-      outputs: [
-        {
-          lock,
-          ...(typeScript ? { type: typeScript } : {}),
-        },
-      ],
+      outputs: [{ lock, ...(typeScript ? { type: typeScript } : {}) }],
       outputsData: [params.cellDataHex],
     });
 
     if (params.previousOutPoint) {
-      tx.addInput({
-        previousOutput: params.previousOutPoint,
-      });
+      tx.addInput({ previousOutput: params.previousOutPoint });
     }
 
     if (typeScript && this.deploymentConfig) {
@@ -578,33 +503,24 @@ export class LiveCkbClient implements CkbClient {
 
     this.eventDataByEventId.set(params.eventId, { bytes, txHash });
     this.eventDataByTxHash.set(txHash.toLowerCase(), bytes);
-
-    return {
-      txHash,
-      explorerUrl: this.getExplorerTxUrl(txHash),
-      mode: this.mode,
-      cellDataHex,
-      ...(blockNumber ? { blockNumber } : {}),
-    };
+    return buildTxReceipt(txHash, this.mode, cellDataHex, blockNumber);
   }
 
   private async resolvePreviousEventBytes(params: CkbFinalizeEventParams): Promise<{
     bytes: Uint8Array;
     outPoint: { txHash: Hex; index: number } | null;
-  }> {
+  } | null> {
     if (params.previousTxHash) {
       const cached = this.eventDataByTxHash.get(params.previousTxHash.toLowerCase());
       if (cached) {
-        return {
-          bytes: cached,
-          outPoint: { txHash: params.previousTxHash, index: 0 },
-        };
+        return { bytes: cached, outPoint: { txHash: params.previousTxHash, index: 0 } };
       }
       try {
-        const cell = await this.client.getCell({
-          txHash: params.previousTxHash,
-          index: 0,
-        });
+        const cell = await this.client.getCellLive(
+          { txHash: params.previousTxHash, index: 0 },
+          true,
+          true,
+        );
         if (cell?.outputData) {
           return {
             bytes: hexToBytes(cell.outputData),
@@ -612,168 +528,184 @@ export class LiveCkbClient implements CkbClient {
           };
         }
       } catch {
-        // Fall through to local eventId cache below.
+        // Fall through to local eventId cache / live type-script lookup below.
       }
-      const byEvent = this.eventDataByEventId.get(params.eventId);
-      if (byEvent) {
-        return {
-          bytes: byEvent.bytes,
-          outPoint: { txHash: byEvent.txHash, index: 0 },
-        };
-      }
-      throw new Error(
-        `LiveCkbClient: previous event cell ${params.previousTxHash} not found on-chain`,
-      );
     }
 
     const byEvent = this.eventDataByEventId.get(params.eventId);
     if (byEvent) {
-      return {
-        bytes: byEvent.bytes,
-        outPoint: { txHash: byEvent.txHash, index: 0 },
-      };
+      return { bytes: byEvent.bytes, outPoint: { txHash: byEvent.txHash, index: 0 } };
     }
-    throw new Error(
-      `LiveCkbClient: cannot finalize event ${params.eventId} without previousTxHash or a locally anchored event cell`,
-    );
+    return null;
   }
 
   async finalizeEventProof(params: CkbFinalizeEventParams): Promise<CkbTxReceipt> {
-    const { bytes: previousBytes, outPoint } = await this.resolvePreviousEventBytes(params);
-    const previous = decodeEventCellData(previousBytes);
+    let resolved = await this.resolvePreviousEventBytes(params);
+    let issuerLockHash: Hex | undefined;
+
+    if (!resolved && this.deploymentConfig) {
+      issuerLockHash = await this.getIssuerLockHash();
+      const typeScript = this.registryTypeScript(
+        buildEventTypeArgs(sha256Hex(params.eventId), issuerLockHash),
+      );
+      if (typeScript) {
+        for await (const cell of this.client.findCellsByType(typeScript, true, 'desc', 1)) {
+          if (!cell.outPoint || !cell.outputData) continue;
+          const liveBytes = hexToBytes(cell.outputData);
+          const liveEvent = decodeEventCellData(liveBytes);
+          const liveTxHash = ccc.hexFrom(cell.outPoint.txHash).toLowerCase() as Hex;
+          if (
+            liveEvent.status === STATUS_SETTLED &&
+            liveEvent.attendanceMerkleRoot === params.attendanceMerkleRoot.toLowerCase()
+          ) {
+            this.eventDataByEventId.set(params.eventId, { bytes: liveBytes, txHash: liveTxHash });
+            this.eventDataByTxHash.set(liveTxHash, liveBytes);
+            return buildTxReceipt(liveTxHash, this.mode, bytesToHex(liveBytes));
+          }
+          resolved = {
+            bytes: liveBytes,
+            outPoint: { txHash: liveTxHash, index: Number(cell.outPoint.index) },
+          };
+          break;
+        }
+      }
+    }
+
+    if (!resolved) {
+      throw new Error(
+        params.previousTxHash
+          ? `LiveCkbClient: previous event cell ${params.previousTxHash} not found live on-chain`
+          : `LiveCkbClient: cannot finalize event ${params.eventId} without previousTxHash or a locally anchored event cell`,
+      );
+    }
+
+    const previous = decodeEventCellData(resolved.bytes);
+    if (
+      previous.status === STATUS_SETTLED &&
+      previous.attendanceMerkleRoot === params.attendanceMerkleRoot.toLowerCase() &&
+      resolved.outPoint
+    ) {
+      return buildTxReceipt(resolved.outPoint.txHash, this.mode, bytesToHex(resolved.bytes));
+    }
+
     const next = buildFinalizedEventCellData(previous, {
       attendanceMerkleRoot: params.attendanceMerkleRoot,
       checkedInCount: params.checkedInCount,
       noShowCount: params.noShowCount,
     });
-    validateEventFinalization(previous, next);
     const bytes = encodeEventCellData(next);
     const cellDataHex = bytesToHex(bytes);
 
-    if (!outPoint && this.deploymentConfig) {
+    if (!resolved.outPoint && this.deploymentConfig) {
       throw new Error(
         'LiveCkbClient: deployed registry contract requires previous event cell input for finalization',
       );
     }
 
-    const issuerLockHash = await this.getIssuerLockHash();
+    issuerLockHash ??= await this.getIssuerLockHash();
     const { txHash, blockNumber } = await this.submitCellTransaction({
       cellDataHex,
       typeArgsHex: buildEventTypeArgs(next.eventIdHash, issuerLockHash),
-      previousOutPoint: outPoint,
+      previousOutPoint: resolved.outPoint,
     });
 
+    if (resolved.outPoint) {
+      this.eventDataByTxHash.delete(resolved.outPoint.txHash.toLowerCase());
+    }
     this.eventDataByEventId.set(params.eventId, { bytes, txHash });
     this.eventDataByTxHash.set(txHash.toLowerCase(), bytes);
-
-    return {
-      txHash,
-      explorerUrl: this.getExplorerTxUrl(txHash),
-      mode: this.mode,
-      cellDataHex,
-      ...(blockNumber ? { blockNumber } : {}),
-    };
+    return buildTxReceipt(txHash, this.mode, cellDataHex, blockNumber);
   }
 
   async updateReputation(params: CkbUpdateReputationParams): Promise<CkbTxReceipt> {
-    const next = buildReputationCellData({
-      attendeePubkey: params.attendeePubkey,
-      attendedCount: params.attendedCount,
-      noShowCount: params.noShowCount,
-      reliabilityScore: params.reliabilityScore,
-      lastEventId: params.lastEventId,
-    });
-    const key = params.attendeePubkey.toLowerCase();
-    const issuerLockHash = await this.getIssuerLockHash();
-    const typeArgsHex = buildReputationTypeArgs(next.attendeePubkeyHash, issuerLockHash);
-    const typeScript = this.deploymentConfig ? this.registryTypeScript(typeArgsHex) : undefined;
+    return this.enqueueTx(async () => {
+      const next = buildReputationCellData({
+        attendeePubkey: params.attendeePubkey,
+        attendedCount: params.attendedCount,
+        noShowCount: params.noShowCount,
+        reliabilityScore: params.reliabilityScore,
+        lastEventId: params.lastEventId,
+      });
+      const key = params.attendeePubkey.toLowerCase();
+      const issuerLockHash = await this.getIssuerLockHash();
+      const typeArgsHex = buildReputationTypeArgs(next.attendeePubkeyHash, issuerLockHash);
+      const typeScript = this.deploymentConfig ? this.registryTypeScript(typeArgsHex) : undefined;
 
-    let previousBytes: Uint8Array | null = this.reputationDataByAttendee.get(key) ?? null;
-    let previousOutPoint: { txHash: Hex; index: number } | null =
-      this.reputationOutpointByAttendee.get(key) ?? null;
+      let previousBytes: Uint8Array | null = this.reputationDataByAttendee.get(key) ?? null;
+      let previousOutPoint: { txHash: Hex; index: number } | null =
+        this.reputationOutpointByAttendee.get(key) ?? null;
 
-    // C11: never fork a new Reputation Cell when the outpoint is not in memory.
-    if (!previousOutPoint) {
-      let lookupError: unknown = null;
-      if (params.previousTxHash) {
-        const previousTxHash = params.previousTxHash.toLowerCase() as Hex;
-        try {
-          const cell = await this.client.getCell({ txHash: previousTxHash, index: 0 });
-          if (cell?.outputData) {
-            const fetched = hexToBytes(cell.outputData);
-            decodeReputationCellData(fetched);
-            previousBytes = fetched;
-            previousOutPoint = { txHash: previousTxHash, index: 0 };
-          } else {
-            lookupError = new Error(`cell ${previousTxHash} not found`);
-          }
-        } catch (error) {
-          lookupError = error;
-        }
-      }
-
-      if (!previousOutPoint && this.deploymentConfig && typeScript) {
-        try {
-          for await (const cell of this.client.findCellsByType(typeScript, true, 'desc', 1)) {
-            if (cell.outPoint && cell.outputData) {
+      // C11: never fork a new Reputation Cell when the outpoint is not in memory.
+      if (!previousOutPoint) {
+        let lookupError: unknown = null;
+        if (params.previousTxHash) {
+          const previousTxHash = params.previousTxHash.toLowerCase() as Hex;
+          try {
+            const cell = await this.client.getCellLive(
+              { txHash: previousTxHash, index: 0 },
+              true,
+              true,
+            );
+            if (cell?.outputData) {
               const fetched = hexToBytes(cell.outputData);
               decodeReputationCellData(fetched);
               previousBytes = fetched;
-              previousOutPoint = {
-                txHash: ccc.hexFrom(cell.outPoint.txHash).toLowerCase() as Hex,
-                index: Number(cell.outPoint.index),
-              };
-              break;
+              previousOutPoint = { txHash: previousTxHash, index: 0 };
+            } else {
+              lookupError = new Error(`cell ${previousTxHash} not live`);
             }
+          } catch (error) {
+            lookupError = error;
           }
-        } catch (error) {
-          if (params.previousTxHash) {
-            throw lookupError ?? error;
+        }
+
+        if (!previousOutPoint && this.deploymentConfig && typeScript) {
+          try {
+            for await (const cell of this.client.findCellsByType(typeScript, true, 'desc', 1)) {
+              if (cell.outPoint && cell.outputData) {
+                const fetched = hexToBytes(cell.outputData);
+                decodeReputationCellData(fetched);
+                previousBytes = fetched;
+                previousOutPoint = {
+                  txHash: ccc.hexFrom(cell.outPoint.txHash).toLowerCase() as Hex,
+                  index: Number(cell.outPoint.index),
+                };
+                break;
+              }
+            }
+          } catch (error) {
+            if (params.previousTxHash) {
+              throw lookupError ?? error;
+            }
+            throw error;
           }
-          throw error;
+        }
+
+        if (!previousOutPoint && params.previousTxHash) {
+          throw new Error(
+            `LiveCkbClient: previous reputation cell ${params.previousTxHash} not found live on-chain${lookupError instanceof Error ? `: ${lookupError.message}` : ''}`,
+          );
         }
       }
 
-      if (!previousOutPoint && params.previousTxHash) {
-        throw new Error(
-          `LiveCkbClient: previous reputation cell ${params.previousTxHash} not found on-chain${lookupError instanceof Error ? `: ${lookupError.message}` : ''}`,
-        );
+      if (previousBytes) {
+        validateReputationUpdate(decodeReputationCellData(previousBytes), next);
+      } else {
+        validateReputationCreation(next);
       }
-    }
+      const bytes = encodeReputationCellData(next);
+      const cellDataHex = bytesToHex(bytes);
 
-    if (previousBytes) {
-      const previous = decodeReputationCellData(previousBytes);
-      validateReputationUpdate(previous, next);
-    } else {
-      validateReputationCreation(next);
-    }
-    const bytes = encodeReputationCellData(next);
-    const cellDataHex = bytesToHex(bytes);
+      const { txHash, blockNumber } = await this.submitCellTransactionSerial({
+        cellDataHex,
+        typeArgsHex,
+        previousOutPoint,
+      });
 
-    const { txHash, blockNumber } = await this.submitCellTransaction({
-      cellDataHex,
-      typeArgsHex,
-      previousOutPoint,
+      this.reputationDataByAttendee.set(key, bytes);
+      this.reputationOutpointByAttendee.set(key, { txHash, index: 0 });
+      return buildTxReceipt(txHash, this.mode, cellDataHex, blockNumber);
     });
-
-    this.reputationDataByAttendee.set(key, bytes);
-    this.reputationOutpointByAttendee.set(key, { txHash, index: 0 });
-
-    return {
-      txHash,
-      explorerUrl: this.getExplorerTxUrl(txHash),
-      mode: this.mode,
-      cellDataHex,
-      ...(blockNumber ? { blockNumber } : {}),
-    };
-  }
-
-  async inspectCell(txHash: Hex): Promise<InspectedCkbCell> {
-    const cell = await this.client.getCell({ txHash, index: 0 });
-    if (!cell?.outputData) {
-      throw new Error(`LiveCkbClient: cell ${txHash}:0 not found on-chain`);
-    }
-    return buildInspectedCell(txHash, this.mode, cell.outputData as Hex);
   }
 
   async getStatus(): Promise<{
@@ -785,10 +717,7 @@ export class LiveCkbClient implements CkbClient {
     deployerAddress: string | null;
   }> {
     const tip = await this.client.getTip();
-    let tipBlockNumber: string | null = null;
-    if (tip !== undefined && tip !== null) {
-      tipBlockNumber = ccc.numToHex(tip);
-    }
+    const tipBlockNumber = tip !== undefined && tip !== null ? ccc.numToHex(tip) : null;
 
     let contractDeployed = false;
     if (this.deploymentConfig) {
@@ -815,7 +744,7 @@ export class LiveCkbClient implements CkbClient {
 
     return {
       mode: this.mode,
-      rpcUrl: this.rpcUrl,
+      rpcUrl: sanitizeRpcUrl(this.rpcUrl),
       tipBlockNumber,
       contractDeployed,
       contractCodeHash: this.contractCodeHash,
@@ -830,7 +759,7 @@ export class LiveCkbClient implements CkbClient {
 
 export function createCkbClient(options: CreateCkbClientOptions = {}): CkbClient {
   const envMode = (process.env.TURNUP_CKB_MODE ?? process.env.CKB_MODE)?.toLowerCase();
-  const key = options.privateKey ?? envPrivateKey();
+  const key = resolvePrivateKey(options.privateKey);
   const mode: 'testnet' | 'devnet' | 'offline' =
     options.mode ??
     (envMode === 'offline'

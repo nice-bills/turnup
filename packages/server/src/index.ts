@@ -3,8 +3,6 @@ export {
   TurnupService,
   TurnupError,
   toPublicEvent,
-  serializeEngineState,
-  restoreEngineState,
   type PublicTurnupEvent,
   type TurnupServiceOptions,
   type CreateEventInput,

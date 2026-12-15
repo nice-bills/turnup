@@ -1132,3 +1132,117 @@ test('LiveFiberEngine: unreachable node yields connected=false snapshot entry', 
     );
   }
 });
+
+test('LiveFiberEngine: payHoldInvoiceFromNode fails fast when payer get_payment reports Failed while hub invoice is still Open', async () => {
+  const recorded: RecordedRpc[] = [];
+  const { paymentHash } = generateHoldSecret();
+  let getPaymentCalls = 0;
+
+  const hub = await startMockNode(
+    'hub',
+    (method) => {
+      if (method === 'get_invoice') {
+        return {
+          invoice_address: `fibt1mock${paymentHash.slice(2, 14)}`,
+          invoice: { data: { payment_hash: paymentHash } },
+          status: 'Open',
+        };
+      }
+      throw new Error(`Unexpected hub method ${method}`);
+    },
+    recorded,
+  );
+
+  const alice = await startMockNode(
+    'alice',
+    (method, params) => {
+      const param = (params[0] ?? {}) as Record<string, unknown>;
+      if (method === 'send_payment') {
+        return {
+          payment_hash: paymentHash,
+          payment_preimage: null,
+          status: 'Inflight',
+          fee: '0x0',
+        };
+      }
+      if (method === 'get_payment') {
+        assert.equal(param.payment_hash, paymentHash);
+        getPaymentCalls += 1;
+        // First poll simulates transient RPC error (must be tolerated), second poll flips to Failed.
+        if (getPaymentCalls === 1) {
+          throw new Error('Payment not yet indexed');
+        }
+        return {
+          payment_hash: paymentHash,
+          payment_preimage: null,
+          status: 'Failed',
+          failed_error: 'No route found',
+        };
+      }
+      throw new Error(`Unexpected alice method ${method}`);
+    },
+    recorded,
+  );
+
+  try {
+    const engine = new LiveFiberEngine(
+      {
+        network: 'testnet',
+        currency: 'Fibt',
+        nodes: [
+          {
+            id: 'hub',
+            name: 'Turnup Hub',
+            role: 'hub',
+            rpcUrl: hub.url,
+            pubkey: `0x02${'11'.repeat(32)}`,
+            ckbAddress: 'ckt1hub',
+          },
+          {
+            id: 'alice',
+            name: 'Alice',
+            role: 'attendee',
+            rpcUrl: alice.url,
+            pubkey: `0x02${'33'.repeat(32)}`,
+            ckbAddress: 'ckt1alice',
+          },
+        ],
+      },
+      { pollIntervalMs: 10, holdPollTimeoutMs: 30_000 },
+    );
+
+    const startedAt = Date.now();
+    const res = await engine.payHoldInvoiceFromNode({
+      payerNodeId: 'alice',
+      invoiceAddress: `fibt1mock${paymentHash.slice(2, 14)}`,
+      paymentHash,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.deepEqual(res, { status: 'Open', paymentStatus: 'Failed' });
+    assert.equal(getPaymentCalls, 2);
+    assert.ok(elapsedMs < 1000, `Expected fail-fast (<1000ms), took ${elapsedMs}ms`);
+  } finally {
+    await Promise.all([hub.close(), alice.close()]);
+  }
+});
+
+test('createFiberEngine: TURNUP_FIBER_MODE=simulated overrides TURNUP_FIBER_CONFIG and explicit configPath', () => {
+  const prevMode = process.env.TURNUP_FIBER_MODE;
+  const prevConfig = process.env.TURNUP_FIBER_CONFIG;
+  try {
+    process.env.TURNUP_FIBER_MODE = 'simulated';
+    process.env.TURNUP_FIBER_CONFIG = '/nonexistent/path/nodes.testnet.json';
+
+    const engineFromEnv = createFiberEngine();
+    assert.equal(engineFromEnv.mode, 'simulated');
+
+    const engineWithArg = createFiberEngine('/nonexistent/path/nodes.testnet.json');
+    assert.equal(engineWithArg.mode, 'simulated');
+  } finally {
+    if (prevMode === undefined) delete process.env.TURNUP_FIBER_MODE;
+    else process.env.TURNUP_FIBER_MODE = prevMode;
+    if (prevConfig === undefined) delete process.env.TURNUP_FIBER_CONFIG;
+    else process.env.TURNUP_FIBER_CONFIG = prevConfig;
+  }
+});
