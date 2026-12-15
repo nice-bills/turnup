@@ -139,8 +139,10 @@ export function DoorOverlay({ qr, state }: { qr: DoorQrState; state: 'none' | 'h
         </div>
       ) : (
         <div className="cellqr dim">
-          <div className="big">{qr.token ? 'No code yet' : 'Door locked'}</div>
-          <div className="cap">{qr.token ? 'The door opens with the event' : 'Needs the door device key'}</div>
+          <div className="big">{qr.token ? 'No code yet' : 'Scan at the door'}</div>
+          <div className="cap">
+            {qr.token ? 'The door opens with the event' : "Point your camera at the host's screen"}
+          </div>
         </div>
       )}
     </div>
@@ -160,6 +162,7 @@ export function DoorPane({
   const { details, persona } = t;
   const [busy, setBusy] = useState(false);
   const [pasted, setPasted] = useState('');
+  const [kioskFormOpen, setKioskFormOpen] = useState(false);
   const [receipt, setReceipt] = useState<string | null>(null);
   const me = myGuest(details, persona?.pubkey);
   const keys = t.rsvpKeys(details?.event.id ?? null, persona?.pubkey);
@@ -205,31 +208,7 @@ export function DoorPane({
   let sub = '';
   let actions: ReactNode = null;
 
-  if (!qr.token && ev.status !== 'settled' && ev.status !== 'cancelled' && me?.status !== 'checked_in') {
-    hl = 'Door code locked';
-    sub = 'This screen shows the rotating door code once it has the door device key from the host.';
-    actions = (
-      <form
-        className="inline-form"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (pasted.trim()) qr.applyToken(pasted);
-        }}
-      >
-        <input
-          className="field mono"
-          placeholder="Door device key"
-          value={pasted}
-          onChange={(e) => setPasted(e.target.value)}
-          spellCheck={false}
-          aria-label="Door device key"
-        />
-        <button className="btn small" type="submit">
-          Unlock
-        </button>
-      </form>
-    );
-  } else if (me?.status === 'checked_in') {
+  if (me?.status === 'checked_in') {
     hl = 'Checked in';
     sub = `Scanned at ${me.checkedInAt ? formatTime(me.checkedInAt) : 'the door'}. Your ${ckbLabel(me.requiredStakeShannons)} hold went straight back. Nothing was charged.`;
     const sig = receipt ?? me.checkinReceiptSig ?? null;
@@ -245,17 +224,31 @@ export function DoorPane({
     hl = 'Doors are closed';
     sub = 'There is no code to show for this event any more.';
   } else if (me && (me.status === 'held' || me.status === 'vip_confirmed')) {
-    hl = doorsOpen ? 'Scan the door code' : 'Doors are not open yet';
-    sub = doorsOpen
-      ? 'The code changes every 10 seconds, so a screenshot will not get anyone else in. Scanning releases your hold at no charge.'
-      : `Check-in opens at ${formatTime(opensAt)}, 15 minutes before the start.`;
-    actions = keys ? (
-      <button className="btn" onClick={scan} disabled={busy || !doorsOpen || !qr.qr} data-testid="scan-btn">
-        {busy ? 'Releasing hold' : 'Scan & release $0 hold'}
-      </button>
-    ) : (
-      <span className="meta small">This device does not hold {persona?.name}&rsquo;s pass.</span>
-    );
+    if (qr.token) {
+      hl = doorsOpen ? 'Scan the door code' : 'Doors are not open yet';
+      sub = doorsOpen
+        ? 'The code changes every 10 seconds, so a screenshot will not get anyone else in. Scanning releases your hold at no charge.'
+        : `Check-in opens at ${formatTime(opensAt)}, 15 minutes before the start.`;
+      actions = keys ? (
+        <button className="btn" onClick={scan} disabled={busy || !doorsOpen || !qr.qr} data-testid="scan-btn">
+          {busy ? 'Releasing hold' : 'Scan & release $0 hold'}
+        </button>
+      ) : (
+        <span className="meta small">This device does not hold {persona?.name}&rsquo;s pass.</span>
+      );
+    } else {
+      hl = doorsOpen ? 'Scan at the door' : 'Doors are not open yet';
+      sub = doorsOpen
+        ? "Point your phone camera at the host's rotating Door QR when you arrive. Only the host displays the code; scanning releases your hold at $0."
+        : `Check-in opens at ${formatTime(opensAt)}, 15 minutes before the start. Point your phone camera at the host's Door QR when you arrive.`;
+      actions = keys ? (
+        <span className="meta small">Your seat pass is ready on this device.</span>
+      ) : (
+        <span className="meta small">
+          Open Turnup on the device that RSVPed as {persona?.name} so your check-in pass is ready.
+        </span>
+      );
+    }
   } else if (me?.status === 'pending_hold') {
     hl = 'Pay the hold first';
     sub = 'Your seat is reserved. The door pass works once the hold is paid.';
@@ -284,6 +277,39 @@ export function DoorPane({
         </h1>
         <p className="sub">{sub}</p>
         <div className="actions">{actions}</div>
+        {!qr.token && ev.status !== 'settled' && ev.status !== 'cancelled' && (
+          <div className="kiosk-setup">
+            <button
+              className="tlink small"
+              type="button"
+              aria-expanded={kioskFormOpen}
+              onClick={() => setKioskFormOpen((open) => !open)}
+            >
+              {kioskFormOpen ? 'Hide door screen setup' : 'Setting up a host door screen?'}
+            </button>
+            {kioskFormOpen && (
+              <form
+                className="inline-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (pasted.trim()) qr.applyToken(pasted);
+                }}
+              >
+                <input
+                  className="field mono"
+                  placeholder="Door device key"
+                  value={pasted}
+                  onChange={(e) => setPasted(e.target.value)}
+                  spellCheck={false}
+                  aria-label="Door device key"
+                />
+                <button className="btn small" type="submit">
+                  Unlock
+                </button>
+              </form>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

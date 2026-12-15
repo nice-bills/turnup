@@ -139,6 +139,8 @@ input[type='time'].field::-webkit-calendar-picker-indicator {
 .form-actions .back-link { grid-column: 1 / -1; justify-self: start; }
 .inline-form { display: flex; gap: 10px; align-items: center; margin-top: 16px; width: 100%; max-width: 440px; min-width: 0; }
 .inline-form .field { flex: 1; min-width: 0; }
+.kiosk-setup { margin-top: 22px; display: flex; flex-direction: column; align-items: flex-start; }
+.kiosk-setup .inline-form { margin-top: 6px; }
 
 /* layout */
 .banner { max-width: 1160px; margin: 16px auto 0; padding: 10px 16px; border-radius: 12px; background: #1b1410; color: var(--warn); font-size: 13px; }
