@@ -271,13 +271,48 @@ export function TurnupProvider({ children }: { children: ReactNode }) {
     if (persona && store.personaId !== persona.id) update((s) => ({ ...s, personaId: persona.id }));
   }, [persona, store.personaId, update]);
 
-  // Boot.
+  // Boot + handle real camera QR scan (?checkin=<eventId>&token=<qrToken>).
   useEffect(() => {
     void (async () => {
+      let scanned: { eventId: string; token: string } | null = null;
+      try {
+        const url = new URL(window.location.href);
+        const evId = url.searchParams.get('checkin');
+        const tok = url.searchParams.get('token');
+        if (evId && tok) {
+          scanned = { eventId: evId, token: tok };
+          url.searchParams.delete('checkin');
+          url.searchParams.delete('token');
+          window.history.replaceState(null, '', url.toString());
+        }
+      } catch {
+        // ignore
+      }
       await refreshHealth();
       await Promise.all([refreshInspector(), refreshEvents(), refreshReputation()]);
+      if (scanned) {
+        update((s) => ({ ...s, activeEventId: scanned!.eventId }));
+        setTabState('door');
+        const cur = storeRef.current;
+        const prefix = `${scanned.eventId}:`;
+        const activeP = personasRef.current.find((p) => p.id === cur.personaId);
+        const preferred = activeP ? cur.rsvps[rsvpKey(scanned.eventId, activeP.pubkey)] : undefined;
+        const fallbackEntry = Object.entries(cur.rsvps).find(([k]) => k.startsWith(prefix));
+        const rsvpSecret = preferred?.rsvpSecret ?? fallbackEntry?.[1]?.rsvpSecret ?? null;
+        if (!rsvpSecret) {
+          toast('Seat key is on the device that RSVPed. Open Door there to check in.', 'error');
+          return;
+        }
+        try {
+          await api.checkIn(scanned.eventId, scanned.token, rsvpSecret);
+          toast('Checked in. Your hold was released at no charge.');
+          await refresh();
+        } catch (err) {
+          fail(err);
+        }
+      }
     })();
-  }, [refreshHealth, refreshInspector, refreshEvents, refreshReputation]);
+  }, [refreshHealth, refreshInspector, refreshEvents, refreshReputation, update, toast, fail, refresh]);
 
   // Re-fetch details whenever the event, persona or tokens change.
   const personaPubkey = persona?.pubkey ?? null;

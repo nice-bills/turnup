@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import { networkInterfaces } from 'node:os';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { timingSafeStringEqual } from '@turnup/shared';
@@ -275,10 +276,22 @@ export function createTurnupHttpServer(service: TurnupService, options: HttpServ
     return true;
   };
 
+  const resolveLanOrigin = (req: IncomingMessage): string | undefined => {
+    const explicit = process.env.TURNUP_PUBLIC_ORIGIN?.trim();
+    if (explicit) return explicit.replace(/\/+$/, '');
+    const lanIp = Object.values(networkInterfaces())
+      .flat()
+      .find((n) => n && n.family === 'IPv4' && !n.internal)?.address;
+    if (!lanIp) return undefined;
+    const port = req.socket.localPort;
+    return port && port !== 80 ? `http://${lanIp}:${port}` : `http://${lanIp}`;
+  };
+
   const routes: RouteDef[] = [
-    route('GET', '/api/health', ({ res }) => sendJson(res, 200, {
+    route('GET', '/api/health', ({ req, res }) => sendJson(res, 200, {
       ok: true, service: 'turnup-server', fiberMode: service.fiber.mode, ckbMode: service.ckb.mode,
       demoMode, clockOffsetMs: service.getClockOffset(), timestamp: service.currentNow(),
+      lanOrigin: resolveLanOrigin(req),
     })),
     route('GET', '/api/inspector', async ({ res }) => sendJson(res, 200, await service.getInspectorState())),
     route('POST', '/api/admin/clock', async ({ req, res, auth }) => {

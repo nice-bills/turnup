@@ -119,14 +119,19 @@ export function DoorOverlay({ qr, state }: { qr: DoorQrState; state: 'none' | 'h
           />
         </svg>
       )}
-      {showQr ? (
-        <div className="cellqr" key={qr.qr!.windowIndex} data-testid="door-qr">
-          <QrSvg value={qr.qr!.encoded} label="Door code" />
-          <div className="cap num" ref={cap}>
-            New code in 10s
+      {showQr ? (() => {
+        const localHost = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
+        const baseOrigin = localHost && t.health?.lanOrigin ? t.health.lanOrigin : window.location.origin;
+        const scanUrl = `${baseOrigin}/?checkin=${encodeURIComponent(qr.qr!.eventId)}&token=${encodeURIComponent(qr.qr!.token)}#door`;
+        return (
+          <div className="cellqr" key={qr.qr!.windowIndex} data-testid="door-qr">
+            <QrSvg value={scanUrl} label="Door code" />
+            <div className="cap num" ref={cap}>
+              New code in 10s
+            </div>
           </div>
-        </div>
-      ) : state === 'in' ? (
+        );
+      })() : state === 'in' ? (
         <div className="cellqr">
           <div className="big">You&rsquo;re in</div>
           <div className="cap">Hold released · 0 CKB charged</div>

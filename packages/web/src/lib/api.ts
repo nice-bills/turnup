@@ -42,6 +42,7 @@ export interface Health {
   demoMode: boolean;
   clockOffsetMs: number;
   timestamp: number;
+  lanOrigin?: string;
 }
 
 export interface EventStats {
