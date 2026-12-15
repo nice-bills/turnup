@@ -10,3 +10,6 @@ fnn-bin/
 nodes.*.json
 packages/ckb/contracts/turnup-registry/target/
 *.log
+design-refs/
+mockups/
+mockups-v2/

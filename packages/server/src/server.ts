@@ -1,6 +1,9 @@
 import { timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import { extname, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { TelemetryEvent } from '@turnup/shared';
 import type {
   CheckInAttendeeInput,
@@ -16,6 +19,37 @@ export interface HttpServerOptions {
   sseBacklogLimit?: number;
   demoMode?: boolean;
   adminToken?: string;
+  staticDir?: string | null;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+};
+
+function resolveDefaultStaticDir(): string | null {
+  const envDir = process.env.TURNUP_WEB_DIST;
+  if (envDir && existsSync(envDir)) return resolve(envDir);
+  const candidates = [
+    resolve(fileURLToPath(new URL('.', import.meta.url)), '../../../web/dist'),
+    resolve(fileURLToPath(new URL('.', import.meta.url)), '../../web/dist'),
+    resolve(process.cwd(), 'packages/web/dist'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(resolve(candidate, 'index.html'))) return candidate;
+  }
+  return null;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -180,6 +214,32 @@ export function createTurnupHttpServer(
   const sseBacklogLimit = options.sseBacklogLimit ?? 50;
   const demoMode = options.demoMode ?? process.env.TURNUP_DEMO_MODE === '1';
   const adminToken = options.adminToken ?? process.env.TURNUP_ADMIN_TOKEN ?? '';
+  const staticDir =
+    options.staticDir === undefined ? resolveDefaultStaticDir() : options.staticDir;
+
+  const tryServeStatic = (pathname: string, res: ServerResponse): boolean => {
+    if (!staticDir || pathname.startsWith('/api/') || pathname === '/api') return false;
+    const safeRoot = resolve(staticDir);
+    const cleaned = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+    let candidate = resolve(safeRoot, cleaned);
+    if (candidate !== safeRoot && !candidate.startsWith(safeRoot + sep)) return false;
+    if (!existsSync(candidate) || statSync(candidate).isDirectory()) {
+      candidate = resolve(safeRoot, 'index.html');
+      if (!existsSync(candidate)) return false;
+    }
+    const content = readFileSync(candidate);
+    const mime = MIME_TYPES[extname(candidate).toLowerCase()] ?? 'application/octet-stream';
+    res.statusCode = 200;
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Content-Length', content.length);
+    if (candidate.includes(`${sep}assets${sep}`)) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    } else {
+      res.setHeader('Cache-Control', 'no-cache');
+    }
+    res.end(content);
+    return true;
+  };
 
   const requireHostEvent = (eventId: string, auth: RequestAuth) => {
     const event = service.getEvent(eventId);
@@ -752,6 +812,10 @@ export function createTurnupHttpServer(
     ) {
       const pubkeyOrId = segments[2]!;
       sendJson(res, 200, { reputation: service.getReputation(pubkeyOrId) });
+      return;
+    }
+
+    if (method === 'GET' && tryServeStatic(url.pathname, res)) {
       return;
     }
 
