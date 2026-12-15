@@ -86,7 +86,6 @@ export function DemoStrip() {
       {t.adminToken ? (
         <div className="row static">
           <span className="nm muted">Demo wallets pay holds instantly and the clock can jump ahead.</span>
-          <span />
           <button className="tlink small" onClick={() => t.setAdminToken(null)}>
             Turn off
           </button>
@@ -118,29 +117,100 @@ export function DemoStrip() {
   );
 }
 
-const START_OPTIONS = [
-  { id: '10m', label: 'In 10 minutes', ms: 10 * 60_000 },
-  { id: '1h', label: 'In 1 hour', ms: 60 * 60_000 },
-  { id: '1d', label: 'Tomorrow', ms: 24 * 60 * 60_000 },
+const WINDOW_PRESETS = [
+  { label: '30m', mins: 30 },
+  { label: '45m', mins: 45 },
+  { label: '1h', mins: 60 },
+  { label: '2h', mins: 120 },
 ];
-const WINDOW_OPTIONS = [
-  { id: '45m', label: '45 minutes', ms: 45 * 60_000 },
-  { id: '2h', label: '2 hours', ms: 2 * 60 * 60_000 },
+
+const CANCEL_PRESETS = [
+  { label: 'At start', minsBefore: 0 },
+  { label: '1h before', minsBefore: 60 },
+  { label: '2h before', minsBefore: 120 },
+  { label: '24h before', minsBefore: 1440 },
 ];
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function toLocalDateStr(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function toLocalTimeStr(ms: number): string {
+  const d = new Date(ms);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function parseLocalDateTime(dateStr: string, timeStr: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || !/^\d{2}:\d{2}$/.test(timeStr)) return null;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const [hh, mm] = timeStr.split(':').map(Number);
+  const dt = new Date(y!, m! - 1, d!, hh!, mm!, 0, 0);
+  const ms = dt.getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
 
 function CreateEvent({ onDone, canClose }: { onDone: () => void; canClose: boolean }) {
   const t = useTurnup();
   const host = t.inspector?.participants.find((p) => p.role === 'host') ?? null;
+  const initStart = Math.ceil((t.serverNow() + 10 * 60_000) / 60_000) * 60_000;
   const [title, setTitle] = useState('');
   const [venue, setVenue] = useState('');
   const [capacity, setCapacity] = useState('8');
   const [stake, setStake] = useState('5');
   const [split, setSplit] = useState<SplitMode>('attendee_pool');
   const [sponsor, setSponsor] = useState('15');
-  const [start, setStart] = useState('10m');
-  const [win, setWin] = useState('45m');
+  const [startDate, setStartDate] = useState(() => toLocalDateStr(initStart));
+  const [startTime, setStartTime] = useState(() => toLocalTimeStr(initStart));
+  const [endTime, setEndTime] = useState(() => toLocalTimeStr(initStart + 45 * 60_000));
+  const [startPreset, setStartPreset] = useState<'10m' | '1h' | 'tonight' | 'tomorrow' | null>('10m');
+  const [cancelBeforeMins, setCancelBeforeMins] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+
+  const applyStartMs = (ms: number, windowMins?: number) => {
+    const rounded = Math.ceil(ms / 60_000) * 60_000;
+    const prevStart = parseLocalDateTime(startDate, startTime);
+    const prevEnd = prevStart !== null ? computeCutoffMs(prevStart, endTime) : null;
+    const keepMins = windowMins ?? (prevStart !== null && prevEnd !== null ? Math.max(15, Math.round((prevEnd - prevStart) / 60_000)) : 45);
+    setStartDate(toLocalDateStr(rounded));
+    setStartTime(toLocalTimeStr(rounded));
+    setEndTime(toLocalTimeStr(rounded + keepMins * 60_000));
+  };
+
+  const computeCutoffMs = (startsAtMs: number, endTimeStr: string): number | null => {
+    const sameDay = parseLocalDateTime(toLocalDateStr(startsAtMs), endTimeStr);
+    if (sameDay === null) return null;
+    return sameDay > startsAtMs ? sameDay : sameDay + 24 * 60 * 60_000;
+  };
+
+  const applyStartPreset = (kind: '10m' | '1h' | 'tonight' | 'tomorrow') => {
+    setStartPreset(kind);
+    const now = t.serverNow();
+    if (kind === '10m') return applyStartMs(now + 10 * 60_000);
+    if (kind === '1h') return applyStartMs(now + 60 * 60_000);
+    const d = new Date(now);
+    if (kind === 'tomorrow') d.setDate(d.getDate() + 1);
+    d.setHours(19, 0, 0, 0);
+    if (kind === 'tonight' && d.getTime() <= now + 5 * 60_000) {
+      d.setDate(d.getDate() + 1);
+    }
+    applyStartMs(d.getTime());
+  };
+
+  const applyWindowPreset = (mins: number) => {
+    const s = parseLocalDateTime(startDate, startTime);
+    if (s === null) return;
+    setEndTime(toLocalTimeStr(s + mins * 60_000));
+  };
+
+  const parsedStart = parseLocalDateTime(startDate, startTime);
+  const parsedCutoff = parsedStart !== null ? computeCutoffMs(parsedStart, endTime) : null;
+  const activeWindowMins = parsedStart !== null && parsedCutoff !== null ? Math.round((parsedCutoff - parsedStart) / 60_000) : null;
 
   const createAndSwitch = async (body: Parameters<typeof api.createEvent>[0]) => {
     const res = await api.createEvent(body);
@@ -162,8 +232,14 @@ function CreateEvent({ onDone, canClose }: { onDone: () => void; canClose: boole
     if (sponsorS === null) return setErr('Sponsor pool must be a CKB amount.');
     if (!host) return setErr('The server has no host wallet to receive payouts.');
     const now = t.serverNow();
-    const startsAt = now + (START_OPTIONS.find((o) => o.id === start)?.ms ?? 600_000);
-    const cutoff = startsAt + (WINDOW_OPTIONS.find((o) => o.id === win)?.ms ?? 2_700_000);
+    const startsAt = parseLocalDateTime(startDate, startTime);
+    if (startsAt === null) return setErr('Pick a valid start date and time.');
+    const cutoff = computeCutoffMs(startsAt, endTime);
+    if (cutoff === null || cutoff <= startsAt) return setErr('Check-in end time must be after start.');
+    if (cutoff + 2 * 60 * 60_000 - now > 14 * 24 * 60 * 60_000) {
+      return setErr('Pick a date within 13 days so Fiber holds stay valid through cutoff.');
+    }
+    const earlyCancelDeadlineAt = Math.max(now, startsAt - cancelBeforeMins * 60_000);
     setBusy('create');
     try {
       await createAndSwitch({
@@ -178,7 +254,7 @@ function CreateEvent({ onDone, canClose }: { onDone: () => void; canClose: boole
         hostPubkey: host.pubkey,
         startsAt,
         checkinCutoffAt: cutoff,
-        earlyCancelDeadlineAt: startsAt,
+        earlyCancelDeadlineAt,
       });
       t.toast('Event created and anchored.');
       onDone();
@@ -298,40 +374,106 @@ function CreateEvent({ onDone, canClose }: { onDone: () => void; canClose: boole
               <input className="field num" inputMode="decimal" value={sponsor} onChange={(e) => setSponsor(e.target.value)} name="sponsor" />
             </label>
           )}
+          <div className="fld">
+            <span>When</span>
+            <div className="chips quad">
+              <button className={`chip-btn${startPreset === '10m' ? ' on' : ''}`} type="button" onClick={() => applyStartPreset('10m')}>In 10m</button>
+              <button className={`chip-btn${startPreset === '1h' ? ' on' : ''}`} type="button" onClick={() => applyStartPreset('1h')}>In 1h</button>
+              <button className={`chip-btn${startPreset === 'tonight' ? ' on' : ''}`} type="button" onClick={() => applyStartPreset('tonight')}>Tonight</button>
+              <button className={`chip-btn${startPreset === 'tomorrow' ? ' on' : ''}`} type="button" onClick={() => applyStartPreset('tomorrow')}>Tomorrow</button>
+            </div>
+          </div>
+          <label className="fld">
+            <span>Date</span>
+            <input
+              className="field num"
+              type="date"
+              value={startDate}
+              min={toLocalDateStr(t.serverNow())}
+              max={toLocalDateStr(t.serverNow() + 13 * 24 * 60 * 60_000)}
+              onChange={(e) => {
+                setStartPreset(null);
+                setStartDate(e.target.value);
+              }}
+              name="startDate"
+            />
+          </label>
           <div className="fld-row">
             <label className="fld">
-              <span>Starts</span>
-              <select className="field" value={start} onChange={(e) => setStart(e.target.value)}>
-                {START_OPTIONS.map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {o.label}
-                  </option>
-                ))}
-              </select>
+              <span>Starts at</span>
+              <input
+                className="field num"
+                type="time"
+                value={startTime}
+                onChange={(e) => {
+                  setStartPreset(null);
+                  const nextStart = parseLocalDateTime(startDate, e.target.value);
+                  setStartTime(e.target.value);
+                  if (nextStart !== null && activeWindowMins !== null) {
+                    setEndTime(toLocalTimeStr(nextStart + Math.max(15, activeWindowMins) * 60_000));
+                  }
+                }}
+                name="startTime"
+              />
             </label>
             <label className="fld">
-              <span>Check-in stays open</span>
-              <select className="field" value={win} onChange={(e) => setWin(e.target.value)}>
-                {WINDOW_OPTIONS.map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {o.label}
-                  </option>
-                ))}
-              </select>
+              <span>Closes at</span>
+              <input
+                className="field num"
+                type="time"
+                value={endTime}
+                onChange={(e) => setEndTime(e.target.value)}
+                name="endTime"
+              />
             </label>
           </div>
+          <div className="fld">
+            <span>Check-in window</span>
+            <div className="chips quad">
+              {WINDOW_PRESETS.map((w) => (
+                <button
+                  key={w.mins}
+                  className={`chip-btn${activeWindowMins === w.mins ? ' on' : ''}`}
+                  type="button"
+                  onClick={() => applyWindowPreset(w.mins)}
+                >
+                  {w.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="fld">
+            <span>Free cancel until</span>
+            <div className="chips quad">
+              {CANCEL_PRESETS.map((c) => (
+                <button
+                  key={c.minsBefore}
+                  className={`chip-btn${cancelBeforeMins === c.minsBefore ? ' on' : ''}`}
+                  type="button"
+                  onClick={() => setCancelBeforeMins(c.minsBefore)}
+                >
+                  {c.label}
+                </button>
+              ))}
+            </div>
+            {parsedStart !== null && parsedCutoff !== null && (
+              <p className="sched-summary">
+                Doors open {formatTime(parsedStart - 15 * 60_000)}, close {formatTime(parsedCutoff)}.
+              </p>
+            )}
+          </div>
           {err && <p className="err">{err}</p>}
-          <div className="actions">
+          <div className={`form-actions${t.demoActive ? '' : ' single'}`}>
             <button className="btn" type="submit" disabled={busy !== null} data-testid="create-submit">
-              {busy === 'create' ? 'Creating' : 'Create event'}
+              {busy === 'create' ? 'Anchoring...' : 'Create event'}
             </button>
             {t.demoActive && (
               <button className="btn ghost" type="button" onClick={() => void loadSample()} disabled={busy !== null} data-testid="load-sample">
-                {busy === 'sample' ? 'Setting the room' : 'Load sample meetup'}
+                {busy === 'sample' ? 'Setting up room...' : 'Load sample meetup'}
               </button>
             )}
             {canClose && (
-              <button className="tlink" type="button" onClick={onDone}>
+              <button className="tlink back-link" type="button" onClick={onDone}>
                 Back
               </button>
             )}

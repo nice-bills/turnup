@@ -377,6 +377,12 @@ export interface CkbClient {
   anchorEvent(params: CkbAnchorEventParams): Promise<CkbTxReceipt>;
   finalizeEventProof(params: CkbFinalizeEventParams): Promise<CkbTxReceipt>;
   updateReputation(params: CkbUpdateReputationParams): Promise<CkbTxReceipt>;
+  readReputation?(attendeePubkey: Hex): Promise<{
+    attendedCount: number;
+    noShowCount: number;
+    reliabilityScore: number;
+    txHash: Hex;
+  } | null>;
   getExplorerTxUrl(txHash: Hex): string;
   getStatus(): Promise<{
     mode: 'testnet' | 'devnet' | 'offline';

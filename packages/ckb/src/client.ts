@@ -708,6 +708,43 @@ export class LiveCkbClient implements CkbClient {
     });
   }
 
+  async readReputation(attendeePubkey: Hex): Promise<{
+    attendedCount: number;
+    noShowCount: number;
+    reliabilityScore: number;
+    txHash: Hex;
+  } | null> {
+    if (!this.deploymentConfig || !this.privateKey) return null;
+    try {
+      const probe = buildReputationCellData({
+        attendeePubkey,
+        attendedCount: 0,
+        noShowCount: 0,
+        reliabilityScore: 100,
+        lastEventId: 'lookup',
+      });
+      const issuerLockHash = await this.getIssuerLockHash();
+      const typeScript = this.registryTypeScript(
+        buildReputationTypeArgs(probe.attendeePubkeyHash, issuerLockHash),
+      );
+      if (!typeScript) return null;
+      for await (const cell of this.client.findCellsByType(typeScript, true, 'desc', 1)) {
+        if (cell.outPoint && cell.outputData) {
+          const decoded = decodeReputationCellData(hexToBytes(cell.outputData));
+          return {
+            attendedCount: decoded.attendedCount,
+            noShowCount: decoded.noShowCount,
+            reliabilityScore: Math.round(decoded.reliabilityScoreBps / 100),
+            txHash: ccc.hexFrom(cell.outPoint.txHash).toLowerCase() as Hex,
+          };
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   async getStatus(): Promise<{
     mode: LiveCkbMode;
     rpcUrl: string;

@@ -337,8 +337,18 @@ async function executeSettlementLocked(ctx: ServiceContext, eventId: string): Pr
         const latest = ctx.db.getRsvp(rsvp.id);
         if (!latest || latest.reputationApplied) return;
         const outcome = latest.status === 'checked_in' ? 'attended' : 'no_show';
+        const existingLocal = ctx.db.getReputation(latest.attendeePubkey);
+        const onChain =
+          !existingLocal?.ckbReputationTxHash && ctx.ckb.readReputation
+            ? await ctx.ckb.readReputation(latest.attendeePubkey)
+            : null;
         const rep = ctx.db.transaction(() => {
           const saved = ctx.upsertReputation(latest, now, (rec) => {
+            if (onChain) {
+              rec.attendedCount = Math.max(rec.attendedCount, onChain.attendedCount);
+              rec.noShowCount = Math.max(rec.noShowCount, onChain.noShowCount);
+              rec.ckbReputationTxHash = rec.ckbReputationTxHash ?? onChain.txHash;
+            }
             if (outcome === 'attended') {
               rec.attendedCount += 1;
               rec.totalEarnedShannons = (BigInt(rec.totalEarnedShannons) + BigInt(latest.payoutReceivedShannons)).toString();
