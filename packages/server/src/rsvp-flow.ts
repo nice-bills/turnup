@@ -105,7 +105,11 @@ export async function rsvpForEvent(ctx: ServiceContext, input: RsvpForEventInput
       ? computeReputationTier(existingRep.attendedCount, existingRep.noShowCount)
       : computeReputationTier(0, 0);
 
-    if (existingRep && (existingIdentityHash || tierInfo.tier === 'vip') && !(hasValidToken || demoNodeOwnsPubkey)) {
+    const isBuiltInDemoPersona = Boolean(
+      input.allowDemoPersonaWithoutToken &&
+      ctx.fiber.getParticipants().some((p) => p.role !== 'hub' && p.pubkey.toLowerCase() === attendeePubkey),
+    );
+    if (existingRep && (existingIdentityHash || tierInfo.tier === 'vip') && !(hasValidToken || demoNodeOwnsPubkey || isBuiltInDemoPersona)) {
       throw new TurnupError(403, 'PUBKEY_OWNERSHIP_REQUIRED', 'Valid identityToken required to RSVP with this pubkey');
     }
 

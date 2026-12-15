@@ -55,6 +55,7 @@ const runtime = createTurnupRuntime({
     privateKey,
     deploymentConfigPath: DEPLOYMENT_PATH,
     waitForConfirmationMs: 60_000,
+    confirmImmediately: false,
   },
   httpOptions: {
     demoMode: true,

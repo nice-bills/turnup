@@ -381,6 +381,7 @@ export function createTurnupHttpServer(service: TurnupService, options: HttpServ
         attendeeCkbAddress: getString(body, 'attendeeCkbAddress'),
         identityToken: asStringOrUndefined(body.identityToken) ?? headerValue(req, 'x-identity-token') ?? undefined,
         demoAdminVerified,
+        allowDemoPersonaWithoutToken: demoMode,
         autoPayFromNodeId,
       };
       sendJson(res, 201, await service.rsvpForEvent(input));

@@ -62,6 +62,12 @@ export interface LiveCkbClientOptions {
   deploymentConfig?: CkbDeploymentConfig | null;
   deploymentConfigPath?: string;
   waitForConfirmationMs?: number;
+  /**
+   * When true (default), wait for on-chain block confirmation after each broadcast.
+   * When false, return right after mempool broadcast (~1s) and await the prior
+   * broadcast only before building a subsequent transaction.
+   */
+  confirmImmediately?: boolean;
 }
 
 export interface CreateCkbClientOptions extends Omit<LiveCkbClientOptions, 'mode'> {
@@ -345,10 +351,12 @@ export class LiveCkbClient implements CkbClient {
   private readonly deploymentConfig: CkbDeploymentConfig | null;
   private readonly privateKey?: Hex;
   private readonly waitForConfirmationMs: number;
+  private readonly confirmImmediately: boolean;
   private readonly clientOwner: ccc.Owner<ccc.ClientPublicTestnet>;
   private readonly client: ccc.ClientPublicTestnet;
   private signer?: ccc.SignerCkbPrivateKey;
   private txChain: Promise<unknown> = Promise.resolve();
+  private lastBroadcastTxHash: Hex | null = null;
 
   private readonly eventDataByEventId = new Map<string, { bytes: Uint8Array; txHash: Hex }>();
   private readonly eventDataByTxHash = new Map<string, Uint8Array>();
@@ -363,6 +371,7 @@ export class LiveCkbClient implements CkbClient {
     this.privateKey = resolvePrivateKey(options.privateKey);
     this.rpcUrl = options.rpcUrl ?? process.env.TURNUP_CKB_RPC_URL ?? DEFAULT_TESTNET_RPC_URL;
     this.waitForConfirmationMs = options.waitForConfirmationMs ?? 60_000;
+    this.confirmImmediately = options.confirmImmediately ?? true;
     this.deploymentConfig =
       options.deploymentConfig !== undefined
         ? options.deploymentConfig
@@ -435,11 +444,23 @@ export class LiveCkbClient implements CkbClient {
     return this.enqueueTx(() => this.submitCellTransactionSerial(params));
   }
 
+  private async awaitPendingBroadcast(): Promise<void> {
+    if (!this.lastBroadcastTxHash || this.waitForConfirmationMs <= 0) return;
+    const pending = this.lastBroadcastTxHash;
+    this.lastBroadcastTxHash = null;
+    try {
+      await this.client.waitTransaction(pending, 0, this.waitForConfirmationMs, 2000);
+    } catch {
+      // Best-effort wait; CKB mempool/indexer will surface any real UTXO conflict.
+    }
+  }
+
   private async submitCellTransactionSerial(params: {
     cellDataHex: Hex;
     typeArgsHex?: Hex;
     previousOutPoint?: { txHash: Hex; index: number } | null;
   }): Promise<{ txHash: Hex; blockNumber?: string }> {
+    await this.awaitPendingBroadcast();
     const signer = this.ensureSigner();
     const { script: lock } = await signer.getRecommendedAddressObj();
     const typeScript = this.registryTypeScript(params.typeArgsHex ?? '0x');
@@ -471,18 +492,22 @@ export class LiveCkbClient implements CkbClient {
 
     let blockNumber: string | undefined;
     if (this.waitForConfirmationMs > 0) {
-      try {
-        const confirmed = await this.client.waitTransaction(
-          txHash,
-          0,
-          this.waitForConfirmationMs,
-          2000,
-        );
-        if (confirmed?.blockNumber !== undefined) {
-          blockNumber = ccc.numToHex(confirmed.blockNumber);
+      if (this.confirmImmediately) {
+        try {
+          const confirmed = await this.client.waitTransaction(
+            txHash,
+            0,
+            this.waitForConfirmationMs,
+            2000,
+          );
+          if (confirmed?.blockNumber !== undefined) {
+            blockNumber = ccc.numToHex(confirmed.blockNumber);
+          }
+        } catch {
+          // Transaction was broadcast; block number is optional on the receipt.
         }
-      } catch {
-        // Transaction was broadcast; block number is optional on the receipt.
+      } else {
+        this.lastBroadcastTxHash = txHash;
       }
     }
 
@@ -619,6 +644,7 @@ export class LiveCkbClient implements CkbClient {
 
   async updateReputation(params: CkbUpdateReputationParams): Promise<CkbTxReceipt> {
     return this.enqueueTx(async () => {
+      await this.awaitPendingBroadcast();
       const next = buildReputationCellData({
         attendeePubkey: params.attendeePubkey,
         attendedCount: params.attendedCount,

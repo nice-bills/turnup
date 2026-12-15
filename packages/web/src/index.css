@@ -115,7 +115,9 @@ input[type='time'].field::-webkit-calendar-picker-indicator {
 .field.num { font-variant-numeric: tabular-nums; }
 .form { display: grid; gap: 18px; margin-top: 28px; width: 100%; max-width: 480px; min-width: 0; }
 .fld { display: grid; gap: 8px; min-width: 0; max-width: 100%; align-content: start; }
-.fld > span { color: var(--mute); font-size: 13px; }
+.fld > span, .fld-head { color: var(--mute); font-size: 13px; }
+.fld-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.fld-head .val { color: var(--ink); font-size: 13px; font-variant-numeric: tabular-nums; }
 .fld .seg { margin-top: 0; }
 .fld .seg-note { margin-top: 2px; }
 .fld-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; min-width: 0; align-items: start; }

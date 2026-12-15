@@ -75,6 +75,8 @@ export interface RsvpForEventInput {
   identityToken?: string;
   /** Set ONLY by the HTTP layer after verifying demo mode + admin token. */
   demoAdminVerified?: boolean;
+  /** Set ONLY by the HTTP layer when demoMode is enabled on a sandbox server. */
+  allowDemoPersonaWithoutToken?: boolean;
   autoPayFromNodeId?: string;
 }
 

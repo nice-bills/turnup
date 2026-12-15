@@ -121,15 +121,21 @@ const WINDOW_PRESETS = [
   { label: '30m', mins: 30 },
   { label: '45m', mins: 45 },
   { label: '1h', mins: 60 },
-  { label: '2h', mins: 120 },
 ];
 
 const CANCEL_PRESETS = [
   { label: 'At start', minsBefore: 0 },
   { label: '1h before', minsBefore: 60 },
-  { label: '2h before', minsBefore: 120 },
   { label: '24h before', minsBefore: 1440 },
 ];
+
+function formatDurationMins(mins: number): string {
+  if (mins <= 0) return '0m';
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  if (h === 0) return `${m}m`;
+  return m === 0 ? `${h}h` : `${h}h ${m}m`;
+}
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -167,20 +173,14 @@ function CreateEvent({ onDone, canClose }: { onDone: () => void; canClose: boole
   const [startDate, setStartDate] = useState(() => toLocalDateStr(initStart));
   const [startTime, setStartTime] = useState(() => toLocalTimeStr(initStart));
   const [endTime, setEndTime] = useState(() => toLocalTimeStr(initStart + 45 * 60_000));
-  const [startPreset, setStartPreset] = useState<'10m' | '1h' | 'tonight' | 'tomorrow' | null>('10m');
+  const [customWindowOpen, setCustomWindowOpen] = useState(false);
+  const [customWindowMins, setCustomWindowMins] = useState('90');
+  const [cancelMode, setCancelMode] = useState<'preset' | 'custom'>('preset');
   const [cancelBeforeMins, setCancelBeforeMins] = useState(0);
+  const [cancelDate, setCancelDate] = useState(() => toLocalDateStr(initStart));
+  const [cancelTime, setCancelTime] = useState(() => toLocalTimeStr(initStart));
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
-
-  const applyStartMs = (ms: number, windowMins?: number) => {
-    const rounded = Math.ceil(ms / 60_000) * 60_000;
-    const prevStart = parseLocalDateTime(startDate, startTime);
-    const prevEnd = prevStart !== null ? computeCutoffMs(prevStart, endTime) : null;
-    const keepMins = windowMins ?? (prevStart !== null && prevEnd !== null ? Math.max(15, Math.round((prevEnd - prevStart) / 60_000)) : 45);
-    setStartDate(toLocalDateStr(rounded));
-    setStartTime(toLocalTimeStr(rounded));
-    setEndTime(toLocalTimeStr(rounded + keepMins * 60_000));
-  };
 
   const computeCutoffMs = (startsAtMs: number, endTimeStr: string): number | null => {
     const sameDay = parseLocalDateTime(toLocalDateStr(startsAtMs), endTimeStr);
@@ -188,29 +188,39 @@ function CreateEvent({ onDone, canClose }: { onDone: () => void; canClose: boole
     return sameDay > startsAtMs ? sameDay : sameDay + 24 * 60 * 60_000;
   };
 
-  const applyStartPreset = (kind: '10m' | '1h' | 'tonight' | 'tomorrow') => {
-    setStartPreset(kind);
-    const now = t.serverNow();
-    if (kind === '10m') return applyStartMs(now + 10 * 60_000);
-    if (kind === '1h') return applyStartMs(now + 60 * 60_000);
-    const d = new Date(now);
-    if (kind === 'tomorrow') d.setDate(d.getDate() + 1);
-    d.setHours(19, 0, 0, 0);
-    if (kind === 'tonight' && d.getTime() <= now + 5 * 60_000) {
-      d.setDate(d.getDate() + 1);
-    }
-    applyStartMs(d.getTime());
-  };
-
   const applyWindowPreset = (mins: number) => {
+    setErr(null);
+    setCustomWindowOpen(false);
     const s = parseLocalDateTime(startDate, startTime);
     if (s === null) return;
     setEndTime(toLocalTimeStr(s + mins * 60_000));
   };
 
+  const openCustomWindow = () => {
+    setErr(null);
+    setCustomWindowOpen(true);
+    if (activeWindowMins !== null) setCustomWindowMins(String(activeWindowMins));
+  };
+
+  const openCustomCancel = () => {
+    setErr(null);
+    const s = parseLocalDateTime(startDate, startTime) ?? initStart;
+    const base = Math.max(t.serverNow(), s - (cancelBeforeMins || 60) * 60_000);
+    setCancelDate(toLocalDateStr(base));
+    setCancelTime(toLocalTimeStr(base));
+    setCancelMode('custom');
+  };
+
   const parsedStart = parseLocalDateTime(startDate, startTime);
   const parsedCutoff = parsedStart !== null ? computeCutoffMs(parsedStart, endTime) : null;
   const activeWindowMins = parsedStart !== null && parsedCutoff !== null ? Math.round((parsedCutoff - parsedStart) / 60_000) : null;
+  const isPresetWindow = !customWindowOpen && WINDOW_PRESETS.some((w) => w.mins === activeWindowMins);
+  const parsedCancelMs =
+    cancelMode === 'custom'
+      ? parseLocalDateTime(cancelDate, cancelTime)
+      : parsedStart !== null
+        ? Math.max(t.serverNow(), parsedStart - cancelBeforeMins * 60_000)
+        : null;
 
   const createAndSwitch = async (body: Parameters<typeof api.createEvent>[0]) => {
     const res = await api.createEvent(body);
@@ -239,7 +249,15 @@ function CreateEvent({ onDone, canClose }: { onDone: () => void; canClose: boole
     if (cutoff + 2 * 60 * 60_000 - now > 14 * 24 * 60 * 60_000) {
       return setErr('Pick a date within 13 days so Fiber holds stay valid through cutoff.');
     }
-    const earlyCancelDeadlineAt = Math.max(now, startsAt - cancelBeforeMins * 60_000);
+    let earlyCancelDeadlineAt: number;
+    if (cancelMode === 'custom') {
+      const customCancel = parseLocalDateTime(cancelDate, cancelTime);
+      if (customCancel === null) return setErr('Pick a valid free-cancel date and time.');
+      if (customCancel > cutoff) return setErr('Free-cancel deadline must be before check-in closes.');
+      earlyCancelDeadlineAt = customCancel;
+    } else {
+      earlyCancelDeadlineAt = Math.max(now, startsAt - cancelBeforeMins * 60_000);
+    }
     setBusy('create');
     try {
       await createAndSwitch({
@@ -343,20 +361,20 @@ function CreateEvent({ onDone, canClose }: { onDone: () => void; canClose: boole
         >
           <label className="fld">
             <span>Name</span>
-            <input className="field" value={title} onChange={(e) => setTitle(e.target.value)} maxLength={140} placeholder="Systems & Espresso" name="title" />
+            <input className="field" value={title} onChange={(e) => { setErr(null); setTitle(e.target.value); }} maxLength={140} placeholder="Systems & Espresso" name="title" />
           </label>
           <label className="fld">
             <span>Where</span>
-            <input className="field" value={venue} onChange={(e) => setVenue(e.target.value)} maxLength={200} placeholder="Hollis Room, upstairs" name="venue" />
+            <input className="field" value={venue} onChange={(e) => { setErr(null); setVenue(e.target.value); }} maxLength={200} placeholder="Hollis Room, upstairs" name="venue" />
           </label>
           <div className="fld-row">
             <label className="fld">
               <span>Seats</span>
-              <input className="field num" inputMode="numeric" value={capacity} onChange={(e) => setCapacity(e.target.value)} name="capacity" />
+              <input className="field num" inputMode="numeric" value={capacity} onChange={(e) => { setErr(null); setCapacity(e.target.value); }} name="capacity" />
             </label>
             <label className="fld">
               <span>Hold, CKB</span>
-              <input className="field num" inputMode="decimal" value={stake} onChange={(e) => setStake(e.target.value)} name="stake" />
+              <input className="field num" inputMode="decimal" value={stake} onChange={(e) => { setErr(null); setStake(e.target.value); }} name="stake" />
             </label>
           </div>
           <div className="fld">
@@ -364,25 +382,16 @@ function CreateEvent({ onDone, canClose }: { onDone: () => void; canClose: boole
             <Seg
               value={split}
               options={(['attendee_pool', 'venue_recovery', 'sponsor_boosted'] as const).map((v) => ({ v, label: SPLIT_LABEL[v]! }))}
-              onChange={(v) => setSplit(v as SplitMode)}
+              onChange={(v) => { setErr(null); setSplit(v as SplitMode); }}
             />
             <p className="seg-note">{SEG_NOTE[split](0)}</p>
           </div>
           {split === 'sponsor_boosted' && (
             <label className="fld">
               <span>Sponsor pool, CKB</span>
-              <input className="field num" inputMode="decimal" value={sponsor} onChange={(e) => setSponsor(e.target.value)} name="sponsor" />
+              <input className="field num" inputMode="decimal" value={sponsor} onChange={(e) => { setErr(null); setSponsor(e.target.value); }} name="sponsor" />
             </label>
           )}
-          <div className="fld">
-            <span>When</span>
-            <div className="chips quad">
-              <button className={`chip-btn${startPreset === '10m' ? ' on' : ''}`} type="button" onClick={() => applyStartPreset('10m')}>In 10m</button>
-              <button className={`chip-btn${startPreset === '1h' ? ' on' : ''}`} type="button" onClick={() => applyStartPreset('1h')}>In 1h</button>
-              <button className={`chip-btn${startPreset === 'tonight' ? ' on' : ''}`} type="button" onClick={() => applyStartPreset('tonight')}>Tonight</button>
-              <button className={`chip-btn${startPreset === 'tomorrow' ? ' on' : ''}`} type="button" onClick={() => applyStartPreset('tomorrow')}>Tomorrow</button>
-            </div>
-          </div>
           <label className="fld">
             <span>Date</span>
             <input
@@ -392,7 +401,7 @@ function CreateEvent({ onDone, canClose }: { onDone: () => void; canClose: boole
               min={toLocalDateStr(t.serverNow())}
               max={toLocalDateStr(t.serverNow() + 13 * 24 * 60 * 60_000)}
               onChange={(e) => {
-                setStartPreset(null);
+                setErr(null);
                 setStartDate(e.target.value);
               }}
               name="startDate"
@@ -406,7 +415,7 @@ function CreateEvent({ onDone, canClose }: { onDone: () => void; canClose: boole
                 type="time"
                 value={startTime}
                 onChange={(e) => {
-                  setStartPreset(null);
+                  setErr(null);
                   const nextStart = parseLocalDateTime(startDate, e.target.value);
                   setStartTime(e.target.value);
                   if (nextStart !== null && activeWindowMins !== null) {
@@ -422,40 +431,123 @@ function CreateEvent({ onDone, canClose }: { onDone: () => void; canClose: boole
                 className="field num"
                 type="time"
                 value={endTime}
-                onChange={(e) => setEndTime(e.target.value)}
+                onChange={(e) => {
+                  setErr(null);
+                  setEndTime(e.target.value);
+                  if (parsedStart !== null) {
+                    const nextCut = computeCutoffMs(parsedStart, e.target.value);
+                    if (nextCut !== null) {
+                      const mins = Math.round((nextCut - parsedStart) / 60_000);
+                      setCustomWindowMins(String(mins));
+                      setCustomWindowOpen(!WINDOW_PRESETS.some((w) => w.mins === mins));
+                    }
+                  }
+                }}
                 name="endTime"
               />
             </label>
           </div>
           <div className="fld">
-            <span>Check-in window</span>
+            <div className="fld-head">
+              <span>Check-in window</span>
+              {activeWindowMins !== null && <span className="val">{formatDurationMins(activeWindowMins)}</span>}
+            </div>
             <div className="chips quad">
               {WINDOW_PRESETS.map((w) => (
                 <button
                   key={w.mins}
-                  className={`chip-btn${activeWindowMins === w.mins ? ' on' : ''}`}
+                  className={`chip-btn${isPresetWindow && activeWindowMins === w.mins ? ' on' : ''}`}
                   type="button"
                   onClick={() => applyWindowPreset(w.mins)}
                 >
                   {w.label}
                 </button>
               ))}
+              <button
+                className={`chip-btn${!isPresetWindow ? ' on' : ''}`}
+                type="button"
+                onClick={openCustomWindow}
+              >
+                Custom
+              </button>
             </div>
+            {customWindowOpen && (
+              <label className="fld">
+                <span>Custom window, minutes</span>
+                <input
+                  className="field num"
+                  type="number"
+                  inputMode="numeric"
+                  min={5}
+                  max={720}
+                  value={customWindowMins}
+                  onChange={(e) => {
+                    setErr(null);
+                    setCustomWindowMins(e.target.value);
+                    const mins = Number(e.target.value);
+                    if (parsedStart !== null && Number.isFinite(mins) && mins >= 5 && mins <= 720) {
+                      setEndTime(toLocalTimeStr(parsedStart + mins * 60_000));
+                    }
+                  }}
+                  name="customWindowMins"
+                />
+              </label>
+            )}
           </div>
           <div className="fld">
-            <span>Free cancel until</span>
+            <div className="fld-head">
+              <span>Free cancel until</span>
+              {parsedCancelMs !== null && <span className="val">{formatTime(parsedCancelMs)}</span>}
+            </div>
             <div className="chips quad">
               {CANCEL_PRESETS.map((c) => (
                 <button
                   key={c.minsBefore}
-                  className={`chip-btn${cancelBeforeMins === c.minsBefore ? ' on' : ''}`}
+                  className={`chip-btn${cancelMode === 'preset' && cancelBeforeMins === c.minsBefore ? ' on' : ''}`}
                   type="button"
-                  onClick={() => setCancelBeforeMins(c.minsBefore)}
+                  onClick={() => {
+                    setErr(null);
+                    setCancelMode('preset');
+                    setCancelBeforeMins(c.minsBefore);
+                  }}
                 >
                   {c.label}
                 </button>
               ))}
+              <button
+                className={`chip-btn${cancelMode === 'custom' ? ' on' : ''}`}
+                type="button"
+                onClick={openCustomCancel}
+              >
+                Custom
+              </button>
             </div>
+            {cancelMode === 'custom' && (
+              <div className="fld-row">
+                <label className="fld">
+                  <span>Cancel date</span>
+                  <input
+                    className="field num"
+                    type="date"
+                    value={cancelDate}
+                    min={toLocalDateStr(t.serverNow())}
+                    max={startDate}
+                    onChange={(e) => { setErr(null); setCancelDate(e.target.value); }}
+                    name="cancelDate"
+                  />
+                </label>
+                <label className="fld">
+                  <span>Cancel time</span>
+                  <input
+                    className="field num"
+                    type="time"
+                    value={cancelTime}
+                    onChange={(e) => { setErr(null); setCancelTime(e.target.value); }}
+                    name="cancelTime"
+                  />
+                </label>
+              </div>
+            )}
             {parsedStart !== null && parsedCutoff !== null && (
               <p className="sched-summary">
                 Doors open {formatTime(parsedStart - 15 * 60_000)}, close {formatTime(parsedCutoff)}.
