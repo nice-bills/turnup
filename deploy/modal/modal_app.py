@@ -299,6 +299,7 @@ def _start_server() -> subprocess.Popen[str]:
     max_containers=1,
     scaledown_window=300,
 )
+@modal.concurrent(max_inputs=100)
 @modal.web_server(SERVER_PORT, startup_timeout=180)
 def web() -> None:
     """Boot the fnn cluster and the Turnup server, then return.
