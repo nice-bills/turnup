@@ -11,7 +11,7 @@ import https from 'node:https';
 
 const PORT = Number(process.env.PORT || 10000);
 const UPSTREAM_URL = (
-  process.env.UPSTREAM_URL || 'https://nice-bills--turnup-live-web.modal.run'
+  process.env.UPSTREAM_URL || 'https://nice-bills--turnup-live-web.us-east.modal.run'
 ).replace(/\/+$/, '');
 const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 120000);
 

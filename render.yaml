@@ -14,6 +14,6 @@ services:
     healthCheckPath: /_proxy_health
     envVars:
       - key: UPSTREAM_URL
-        value: "https://nice-bills--turnup-live-web.modal.run"
+        value: "https://nice-bills--turnup-live-web.us-east.modal.run"
       - key: NODE_VERSION
         value: "24"
