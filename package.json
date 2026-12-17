@@ -7,6 +7,7 @@
     "build": "pnpm -r build",
     "test": "pnpm -r test",
     "typecheck": "pnpm -r typecheck",
+    "start": "TURNUP_PUBLIC_SANDBOX=1 pnpm --filter @turnup/server start",
     "dev:server": "pnpm --filter @turnup/server dev"
   },
   "devDependencies": {

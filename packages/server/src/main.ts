@@ -7,7 +7,7 @@ const runtime = createTurnupRuntime();
 
 runtime.server.listen(port, host, () => {
   console.log(
-    `[turnup] listening on http://${host}:${port} (fiber=${runtime.fiber.mode}/${runtime.fiber.currency}, ckb=${runtime.ckb.mode})`,
+    `[turnup] listening on http://localhost:${port} (bind ${host}, fiber=${runtime.fiber.mode}/${runtime.fiber.currency}, ckb=${runtime.ckb.mode})`,
   );
 });
 
