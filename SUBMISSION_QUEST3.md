@@ -3,7 +3,6 @@
 Show Me the Use Case: Fiber Network Product Hackathon. Final deliverables. Submissions close **Friday 18 December 2026, 23:59 UTC**.
 
 > Notes for the author (delete before pasting):
-> - Swap in the live hosted URL everywhere it says `LIVE_URL` once the deploy is up.
 > - Swap in the YouTube link where it says `VIDEO_URL`.
 > - The form field names in the last section follow the deliverables list on the hackathon announcement. Match them to the actual CKBoost form when it opens.
 
@@ -68,7 +67,7 @@ Around that core:
 ## 6. Verified Testnet proof and links
 
 - **Repository:** https://github.com/nice-bills/turnup
-- **Live app:** `LIVE_URL`
+- **Live app:** https://getturnup.onrender.com
 - **Video:** `VIDEO_URL`
 
 **Contract on CKB Testnet (Pudge)**
@@ -185,7 +184,7 @@ How it works:
 - No-show holds are settled and split to guests who came (112 ms keysend, 0 fee).
 - A 5.4 KB Rust contract on CKB Testnet anchors each event and stores each guest's show-up record.
 
-Live app: LIVE_URL
+Live app: https://getturnup.onrender.com
 Code: https://github.com/nice-bills/turnup
 Contract deploy: https://pudge.explorer.nervos.org/transaction/0x09b46bdf9bd980cfdd45394963a49ec645ceb169c31482ea9bea401aee4b7808
 
@@ -268,7 +267,7 @@ Turnup lets meetup and workshop hosts take a small refundable deposit for free R
 First users are hosts of recurring tech and crypto meetups with 20 to 300 guests. They see no-shows every month and their guests already use wallets. Next are workshops and study groups with fixed seats, then small venues that lose money to booking no-shows, such as supper clubs and studios. Product fit: the host keeps free RSVPs but stops paying for empty seats, and guests who show up lose nothing. Acquisition: start with Nervos and Fiber community events, then other developer meetup groups and hackathon side events. Every guest sees Turnup at check-in, so each event markets the next. Market sizing is in my Quest 2 answers.
 
 **Hosted product interface**
-LIVE_URL
+https://getturnup.onrender.com
 
 **Video demonstration**
 VIDEO_URL
