@@ -4,6 +4,10 @@
 
 Turnup is for people who run small events: meetups, workshops, supper clubs, study groups and small venues. Guests put down a small refundable deposit to hold a seat. If they come, it costs them nothing. If they skip, their deposit goes to the people who came, or to the venue.
 
+**Built on Fiber Network and Nervos CKB**
+- **Fiber Network (`fnn v0.10.1`):** holds each guest's refundable deposit as a Hold Invoice. Showing up cancels it in **3 ms at $0 fee**. Skipping settles it in **2 ms**, and split payouts reach the guests who came in **112 ms**.
+- **Nervos CKB (5.4 KB Rust RISC-V contract, live on Testnet):** locks each event's rules, its final attendance Merkle root (a single fingerprint of who came), and each guest's portable, tamper-proof Show-Up Passport on chain.
+
 ![The event room: every seat is a cell, guests press and hold to RSVP](docs/screenshots/event-room.png)
 
 ## The problem
