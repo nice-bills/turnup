@@ -371,7 +371,9 @@ export class LiveCkbClient implements CkbClient {
     this.privateKey = resolvePrivateKey(options.privateKey);
     this.rpcUrl = options.rpcUrl ?? process.env.TURNUP_CKB_RPC_URL ?? DEFAULT_TESTNET_RPC_URL;
     this.waitForConfirmationMs = options.waitForConfirmationMs ?? 60_000;
-    this.confirmImmediately = options.confirmImmediately ?? true;
+    this.confirmImmediately =
+      options.confirmImmediately ??
+      (process.env.TURNUP_CKB_CONFIRM_IMMEDIATELY !== '0');
     this.deploymentConfig =
       options.deploymentConfig !== undefined
         ? options.deploymentConfig

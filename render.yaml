@@ -1,0 +1,19 @@
+# Render Blueprint for the Turnup public clean URL.
+#
+# Render terminates TLS for getturnup.onrender.com and this Node service
+# streams every request straight through to the Modal live Testnet backend,
+# including Server-Sent Events.
+
+services:
+  - type: web
+    name: getturnup
+    runtime: node
+    plan: free
+    buildCommand: "echo 'no build needed'"
+    startCommand: "node deploy/render/proxy.mjs"
+    healthCheckPath: /_proxy_health
+    envVars:
+      - key: UPSTREAM_URL
+        value: "https://nice-bills--turnup-live-web.modal.run"
+      - key: NODE_VERSION
+        value: "24"
