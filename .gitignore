@@ -13,10 +13,3 @@ packages/ckb/contracts/turnup-registry/target/
 design-refs/
 mockups/
 mockups-v2/
-
-# video build artifacts
-video/out/frames/
-video/out/*.mp4
-video/audio/stem_*.wav
-video/audio/mix_*.wav
-video/audio/mix_info.json
