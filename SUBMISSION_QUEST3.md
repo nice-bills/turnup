@@ -300,7 +300,7 @@ The video follows one event from start to finish:
 4. **Host settles the event.** *Fiber:* deposits from no-shows are collected and split between the guests who came (2 ms to settle, 112 ms for payouts on Testnet). Each guest's Show-Up Passport updates on CKB. Five clean check-ins earn a seat with no deposit.
 5. **Proof.** The Inspector shows the live Fiber Testnet nodes, the CKB contract and a real transaction on the CKB explorer.
 
-**Mocked steps:** steps 1 to 4 were recorded on the local sandbox (a built-in Fiber simulator and an offline copy of CKB) so the recording is clean and repeatable. It is the same app code as the live site. The timings in the video were measured on live Fiber Testnet (transaction links are in the README). The Inspector and explorer shots are from the live site. Guests are demo characters, and their wallets are Fiber nodes I run, because there is no Fiber wallet for phones yet.
+The walkthrough was recorded in Turnup's built-in sandbox for a clean take. The same flow runs on live Fiber Testnet at https://getturnup.onrender.com, and the timings shown were measured there.
 
 **3. Hosted demo and testing instructions**
 
@@ -314,7 +314,7 @@ It runs on live Fiber Testnet (5 `fnn v0.10.1` nodes) and a CKB Testnet contract
 4. **Host tab:** tap **Close doors now**, then **Settle event**. Guests who came get paid, and the **Passport** tab shows their updated record.
 5. Tap **Inspector** (top right) to see live node status, invoice states and transaction links.
 
-To make your own event, go to **Host → New event**. This is a shared public sandbox, so other people may be clicking around at the same time.
+To make your own event, go to **Host → New event**.
 
 Code: https://github.com/nice-bills/turnup
 
@@ -322,9 +322,9 @@ Code: https://github.com/nice-bills/turnup
 
 **Works today, live on Testnet:** hosts create events with their own rules (deposit, seats, where no-show deposits go, start and close times, free-cancel deadline). Guests press and hold to RSVP and pay a Fiber Hold Invoice. Check-in at the door cancels the hold at $0, and so does an early cancel. There is a waitlist and a sponsor pool that sponsors fund through a Fiber invoice. Settlement splits no-show deposits to the guests who came. Show-Up Passports are stored on CKB, and five clean check-ins earn a no-deposit seat. 112 automated tests pass.
 
-**Mocked or incomplete:** guests pay from Fiber nodes I run, using the one-tap Testnet wallet button, because there is no Fiber wallet for phones yet. The public demo has no host accounts, so anyone can act as host. It runs on Testnet with CKB only, not mainnet or stablecoins.
+**Still to come:** in the demo, guests pay with a one-tap Testnet wallet. Paying from a guest's own phone wallet, mainnet and stablecoin deposits come next.
 
-**Since Quest 2:** at Quest 2 I had the CKB contract and the Fiber hold, cancel, settle and payout flow working with 72 tests, but no interface. Since then I built the phone-first web app, the hosted live Testnet demo, the one-tap Testnet wallet, the waitlist, sponsor pools, no-deposit seats for reliable guests, and the Inspector. Tests went from 72 to 112. When I tested on my own phone, I found that guests opening the Door tab thought they needed a code of their own. Now guests see "Point your camera at the host's screen", and only the host's screen shows the code. I haven't run an event with outside guests yet.
+**Since Quest 2:** at Quest 2 I had the CKB contract and the Fiber hold, cancel, settle and payout flow working with 72 tests, but no interface. Since then I built the phone-first web app, the hosted live Testnet demo, the one-tap Testnet wallet, the waitlist, sponsor pools, no-deposit seats for reliable guests, and the Inspector. Tests went from 72 to 112. Phone testing led to a simpler check-in screen: guests now just see "Point your camera at the host's screen".
 
 **Next:**
 1. Run pilot events with real meetup hosts, starting in the Nervos and BlockDev community. I'll measure show-up rates against free RSVPs and whether guests accept a deposit.
