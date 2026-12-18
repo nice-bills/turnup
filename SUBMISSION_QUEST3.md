@@ -3,7 +3,6 @@
 Show Me the Use Case: Fiber Network Product Hackathon. Final deliverables. Submissions close **Friday 18 December 2026, 23:59 UTC**.
 
 > Notes for the author (delete before pasting):
-> - Swap in the YouTube link where it says `VIDEO_URL`.
 > - The form field names in the last section follow the deliverables list on the hackathon announcement. Match them to the actual CKBoost form when it opens.
 
 ---
@@ -68,7 +67,7 @@ Around that core:
 
 - **Repository:** https://github.com/nice-bills/turnup
 - **Live app:** https://getturnup.onrender.com
-- **Video:** `VIDEO_URL`
+- **Video:** https://youtu.be/CxOCib5Q7GE
 
 **Contract on CKB Testnet (Pudge)**
 
@@ -221,7 +220,7 @@ Turnup: guests lock a small deposit to hold a seat. Scan the door QR and you pay
 
 Built on Fiber Hold Invoices + @NervosNetwork CKB. Live on Testnet.
 
-VIDEO_URL
+https://youtu.be/CxOCib5Q7GE
 ```
 
 **Thread (4 posts)**
@@ -270,7 +269,7 @@ First users are hosts of recurring tech and crypto meetups with 20 to 300 guests
 https://getturnup.onrender.com
 
 **Video demonstration**
-VIDEO_URL
+https://youtu.be/CxOCib5Q7GE
 
 **Technical breakdown, including how the project uses Fiber**
 Every seat deposit is a Fiber Hold Invoice created through `fnn v0.10.1` JSON-RPC (`new_invoice` with only a `payment_hash`). When the guest pays, the invoice shows `Received`: the funds are locked, not taken. Check-in or an early cancel calls `cancel_invoice`, which undoes the lock at $0 (3 ms on Testnet). A no-show calls `settle_invoice` with the preimage (2 ms), then the server sends keysend payouts with `custom_records` to each guest who came (112 ms, fee 0). Sponsor pools are paid with a standard Fiber invoice. On CKB, a 5.4 KB `no_std` Rust contract (`turnup-registry`, RISC-V) enforces 128-byte event cells (rules fixed at creation, one-time close with a Merkle root of attendance) and 80-byte reputation cells (counts only go up, issuer-only updates). The server (Node 26, SQLite) handles seat locks, the waitlist, a 10-second rotating HMAC door QR, crash-safe settlement that never double-pays, and live updates. 112 automated tests pass, and three scripts prove the flow on live Testnet. Live: contract, cells, Fiber holds, cancels, settles and payouts. Simulated: the zero-setup local sandbox, and guest wallets in the Testnet sandbox are demo nodes. Code: https://github.com/nice-bills/turnup

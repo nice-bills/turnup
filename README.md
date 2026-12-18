@@ -43,6 +43,8 @@ If a guest cancels before the deadline, they also pay nothing, and the next pers
 
 Try Turnup live on Testnet (no wallet or terminal required): **[https://getturnup.onrender.com](https://getturnup.onrender.com)**
 
+Watch the 2-minute demo: **[https://youtu.be/CxOCib5Q7GE](https://youtu.be/CxOCib5Q7GE)**
+
 It runs against our live 5-node `fnn v0.10.1` Fiber Testnet cluster and deployed CKB Testnet contract, with a 1-tap **Pay from Testnet wallet** button on every Hold Invoice. Or run it locally in one command (see [Run it](#run-it)).
 
 ## Why Fiber and Nervos CKB
