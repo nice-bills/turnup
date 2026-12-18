@@ -279,3 +279,55 @@ Every seat deposit is a Fiber Hold Invoice created through `fnn v0.10.1` JSON-RP
 
 **AI allowance claim**
 Author to decide. Up to $20 may be claimed with receipts.
+
+---
+
+## 12. Final CKBoost form (the 4 real fields)
+
+**1. Project pitch**
+
+Turnup is for people who host free meetups and workshops and are tired of half their RSVPs not showing up. Guests hold a seat with a small refundable deposit on Fiber Network. Show up and scan the door code, and you pay $0. Skip, and your deposit goes to the people who came.
+
+**2. Demo video**
+
+https://youtu.be/CxOCib5Q7GE (1:48)
+
+The video follows one event from start to finish:
+
+1. **Host creates an event.** They set the seats, the deposit (5 CKB) and who gets the deposits of people who skip. These rules are saved on Nervos CKB and can't be changed later.
+2. **Guest RSVPs.** They press and hold for one second, then pay a Fiber Hold Invoice. *Fiber:* the money is locked in the guest's own channel, not taken.
+3. **Guest arrives.** They scan the host's door code, which changes every 10 seconds so screenshots don't work. *Fiber:* the hold is cancelled and the guest pays $0 (3 ms, no fee, measured on Testnet).
+4. **Host settles the event.** *Fiber:* deposits from no-shows are collected and split between the guests who came (2 ms to settle, 112 ms for payouts on Testnet). Each guest's Show-Up Passport updates on CKB. Five clean check-ins earn a seat with no deposit.
+5. **Proof.** The Inspector shows the live Fiber Testnet nodes, the CKB contract and a real transaction on the CKB explorer.
+
+**Mocked steps:** steps 1 to 4 were recorded on the local sandbox (a built-in Fiber simulator and an offline copy of CKB) so the recording is clean and repeatable. It is the same app code as the live site. The timings in the video were measured on live Fiber Testnet (transaction links are in the README). The Inspector and explorer shots are from the live site. Guests are demo characters, and their wallets are Fiber nodes I run, because there is no Fiber wallet for phones yet.
+
+**3. Hosted demo and testing instructions**
+
+https://getturnup.onrender.com
+
+It runs on live Fiber Testnet (5 `fnn v0.10.1` nodes) and a CKB Testnet contract. No wallet or signup needed, and it works on a phone.
+
+1. **Event tab:** choose a guest at the top (for example Alice), then press and hold the button for one second to RSVP.
+2. Tap **Pay from Testnet wallet**. Your seat now shows as locked. **Release seat, free** cancels it at $0.
+3. **Check in:** open the **Door** tab on a laptop and scan its code with the phone you RSVPed on. On one device, tap **Scan & release $0 hold** on the Door tab, or **Arrived** next to the guest on the **Host** tab.
+4. **Host tab:** tap **Close doors now**, then **Settle event**. Guests who came get paid, and the **Passport** tab shows their updated record.
+5. Tap **Inspector** (top right) to see live node status, invoice states and transaction links.
+
+To make your own event, go to **Host → New event**. This is a shared public sandbox, so other people may be clicking around at the same time.
+
+Code: https://github.com/nice-bills/turnup
+
+**4. What works now and what comes next**
+
+**Works today, live on Testnet:** hosts create events with their own rules (deposit, seats, where no-show deposits go, start and close times, free-cancel deadline). Guests press and hold to RSVP and pay a Fiber Hold Invoice. Check-in at the door cancels the hold at $0, and so does an early cancel. There is a waitlist and a sponsor pool that sponsors fund through a Fiber invoice. Settlement splits no-show deposits to the guests who came. Show-Up Passports are stored on CKB, and five clean check-ins earn a no-deposit seat. 112 automated tests pass.
+
+**Mocked or incomplete:** guests pay from Fiber nodes I run, using the one-tap Testnet wallet button, because there is no Fiber wallet for phones yet. The public demo has no host accounts, so anyone can act as host. It runs on Testnet with CKB only, not mainnet or stablecoins.
+
+**Since Quest 2:** at Quest 2 I had the CKB contract and the Fiber hold, cancel, settle and payout flow working with 72 tests, but no interface. Since then I built the phone-first web app, the hosted live Testnet demo, the one-tap Testnet wallet, the waitlist, sponsor pools, no-deposit seats for reliable guests, and the Inspector. Tests went from 72 to 112. When I tested on my own phone, I found that guests opening the Door tab thought they needed a code of their own. Now guests see "Point your camera at the host's screen", and only the host's screen shows the code. I haven't run an event with outside guests yet.
+
+**Next:**
+1. Run pilot events with real meetup hosts, starting in the Nervos and BlockDev community. I'll measure show-up rates against free RSVPs and whether guests accept a deposit.
+2. Let guests pay from their own phone: a `fiber:` payment link first, then a Fiber node in the browser with a JoyID passkey and a hosted LSP, so paying takes Face ID and no seed phrase.
+3. Launch on mainnet with stablecoin deposits.
+4. Connect to Luma and Telegram so hosts keep the tools they already use.
